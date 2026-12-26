@@ -19,7 +19,10 @@
     "bot": "npm --prefix bot start",
     "bot:install": "npm --prefix bot install",
     "bot:dev": "NODE_ENV=development dotenv -e .env -- node bot/index.js",
-    "wispbyte": "node index.js"
+    "wispbyte": "node index.js",
+    "manager": "npm --prefix manager start",
+    "manager:install": "npm --prefix manager install",
+    "manager:register": "node manager/scripts/register-bot.mjs"
   },
   "dependencies": {
     "@firebasegen/default-connector": "file:dataconnect-generated/js/default-connector",

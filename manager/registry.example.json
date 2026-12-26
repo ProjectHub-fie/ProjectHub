@@ -1,0 +1,75 @@
+{
+  "bots": [
+    {
+      "bot_id": "primebot",
+      "bot_name": "PrimeBot",
+      "discord_application_id": "123456789012345678",
+      "hosting_provider": "docker",
+      "management_adapter": "docker-engine",
+      "cooldown_seconds": 90,
+      "authorized_user_ids": [],
+      "authorized_role_ids": [],
+      "nodes": {
+        "sn1": {
+          "config": {
+            "healthUrl": "https://sn1.example.internal/health",
+            "managementUrl": "https://sn1.example.internal/manager/restart",
+            "expectedApplicationId": "123456789012345678",
+            "expectedBotId": "primebot",
+            "containerId": "primebot-sn1",
+            "dockerHost": "unix:///var/run/docker.sock",
+            "cooldownSeconds": 90
+          },
+          "credentials": {
+            "signingSecret": "replace-with-a-long-random-secret",
+            "dockerCa": "",
+            "dockerCert": "",
+            "dockerKey": "",
+            "databaseUrl": "postgres://botdb:secret@db.example.internal/primebot"
+          }
+        },
+        "sn2": {
+          "config": {
+            "healthUrl": "https://sn2.example.internal/health",
+            "managementUrl": "https://sn2.example.internal/manager/restart",
+            "expectedApplicationId": "123456789012345678",
+            "expectedBotId": "primebot",
+            "containerId": "primebot-sn2",
+            "dockerHost": "unix:///var/run/docker.sock"
+          },
+          "credentials": {
+            "signingSecret": "replace-with-a-long-random-secret"
+          }
+        },
+        "sn3": {
+          "config": {
+            "healthUrl": "https://sn3.example.internal/health",
+            "expectedApplicationId": "123456789012345678",
+            "expectedBotId": "primebot",
+            "containerId": "primebot-sn3",
+            "dockerHost": "unix:///var/run/docker.sock"
+          },
+          "credentials": {
+            "signingSecret": "replace-with-a-long-random-secret"
+          }
+        }
+      }
+    },
+    {
+      "bot_id": "legacybot",
+      "bot_name": "Legacy Bot",
+      "discord_application_id": "987654321098765432",
+      "hosting_provider": "wispbyte",
+      "management_adapter": "wispbyte",
+      "cooldown_seconds": 120,
+      "nodes": {
+        "ws1": {
+          "config": {
+            "healthUrl": "https://legacybot.example.internal/health",
+            "expectedApplicationId": "987654321098765432"
+          }
+        }
+      }
+    }
+  ]
+}

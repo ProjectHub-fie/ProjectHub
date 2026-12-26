@@ -1,0 +1,21 @@
+{
+  "name": "primebot-support-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Internal PrimeBot support-server manager: a standalone Discord process that monitors and remotely restarts registered bots and their hosting nodes. Independent of every managed bot, its runtime and its database.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "register": "node scripts/register-bot.mjs"
+  },
+  "dependencies": {
+    "debug": "^4.4.3",
+    "discord.js": "^14.27.0",
+    "dotenv": "^17.2.3",
+    "postgres": "^3.4.8"
+  }
+}
