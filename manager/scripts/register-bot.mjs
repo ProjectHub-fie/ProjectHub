@@ -8,8 +8,9 @@
  * credentials get in. The file is read locally, sealed with the manager's
  * encryption key, and nothing secret is printed.
  *
- *   MANAGER_DATABASE_URL=... MANAGER_ENCRYPTION_KEY=... \
+ *   DATABASE_URL=... MANAGER_ENCRYPTION_KEY=... \
  *     node manager/scripts/register-bot.mjs --file manager/registry.example.json
+ *   # MANAGER_DATABASE_URL overrides DATABASE_URL when both are set.
  *
  *   node manager/scripts/register-bot.mjs --list
  *   node manager/scripts/register-bot.mjs --remove primebot
@@ -22,7 +23,7 @@ import { parseRegistryFile, publicBotView } from '../lib/registry-logic.js';
 import { createAdapterRegistry } from '../lib/adapters/index.js';
 import { createPostgresStore } from '../lib/store-postgres.js';
 import { createManagerService } from '../lib/service.js';
-import { loadManagerConfig } from '../lib/config.js';
+import { loadManagerConfig, resolveDatabaseUrl } from '../lib/config.js';
 
 function parseArgs(argv) {
   const args = { file: null, list: false, remove: null, capabilities: false };
@@ -64,7 +65,7 @@ async function readRegistry(file) {
 
 function scrubError(message) {
   let password = '';
-  const databaseUrl = String(process.env.MANAGER_DATABASE_URL ?? '');
+  const databaseUrl = resolveDatabaseUrl(process.env);
   try {
     password = new URL(databaseUrl).password ? decodeURIComponent(new URL(databaseUrl).password) : '';
   } catch {
@@ -81,7 +82,7 @@ async function run() {
   }
 
   const config = loadManagerConfig(process.env);
-  if (!config.databaseUrl) throw new Error('MANAGER_DATABASE_URL is required');
+  if (!config.databaseUrl) throw new Error('A database URL is required (set MANAGER_DATABASE_URL or DATABASE_URL)');
   if (!config.encryptionKey) throw new Error('MANAGER_ENCRYPTION_KEY is required');
 
   const secretBox = createSecretBox(config.encryptionKey);

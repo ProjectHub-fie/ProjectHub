@@ -1,11 +1,10 @@
 /**
  * The real management database.
  *
- * Skipped unless `MANAGER_DATABASE_URL` points at a scratch Postgres. It uses a
- * separate variable from `DATABASE_URL` on purpose: the manager owns its own
- * database and must never be pointed at the ProjectHub one by accident.
- *
- * Every row is namespaced with the bot id and deleted in `finally`.
+ * Skipped unless a scratch Postgres is provided (`MANAGER_DATABASE_URL` or,
+ * falling back, `DATABASE_URL`). The manager's tables are all `manager_*`, so
+ * pointing it at the application database is safe and is the supported way to
+ * run it; the test deletes every row it inserts in `finally`.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,8 +13,9 @@ import { createPostgresStore } from '../manager/lib/store-postgres.js';
 import { createSecretBox } from '../manager/lib/crypto.js';
 import { DuplicateOperationError } from '../manager/lib/store-memory.js';
 import { normalizeDatabaseUrl, sslOptionForUrl } from '../api/_lib/db-url.js';
+import { resolveDatabaseUrl } from '../manager/lib/config.js';
 
-const DATABASE_URL = process.env.MANAGER_DATABASE_URL;
+const DATABASE_URL = resolveDatabaseUrl(process.env);
 
 test('the Postgres store seals credentials, serialises operations and keeps the audit', { skip: !DATABASE_URL }, async () => {
   const botId = `mgr-test-${Date.now().toString(36)}`;

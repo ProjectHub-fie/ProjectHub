@@ -6,9 +6,11 @@
  * anyone who read it decrypt stored host credentials. The process refuses to
  * start when any of them is missing, naming exactly which one.
  *
- * The manager's database is deliberately its own (`MANAGER_DATABASE_URL`). It
- * never falls back to `DATABASE_URL`, because that would make it depend on a
- * managed bot's database and would break the stated independence.
+ * The manager's registry, operations, status, confirmations and audit log live
+ * in its own `manager_*` tables, but they can sit in the same Postgres cluster
+ * as the application: the connection string comes from `MANAGER_DATABASE_URL`
+ * when set, otherwise from `DATABASE_URL`. Managers can therefore be run and
+ * bots maintained from any host that carries the standard connection string.
  */
 
 export const REQUIRED_VARIABLES = [
@@ -18,6 +20,11 @@ export const REQUIRED_VARIABLES = [
   'MANAGER_ENCRYPTION_KEY',
   'MANAGER_OWNER_IDS',
 ];
+
+/** Resolves the Postgres connection string: an explicit override wins. */
+export function resolveDatabaseUrl(env = process.env) {
+  return String(env.MANAGER_DATABASE_URL || '').trim() || String(env.DATABASE_URL || '').trim();
+}
 
 /** Splits a comma/space separated id list, keeping only non-empty values. */
 export function parseIdList(value) {
@@ -41,12 +48,14 @@ function positiveInteger(value, fallback, { min = 1, max = Number.MAX_SAFE_INTEG
 export function loadManagerConfig(env = process.env) {
   const token = String(env.MANAGER_BOT_TOKEN || '').trim();
   const supportGuildId = String(env.SUPPORT_GUILD_ID || '').trim();
-  const databaseUrl = String(env.MANAGER_DATABASE_URL || '').trim();
+  const databaseUrl = resolveDatabaseUrl(env);
+  const databaseSource = String(env.MANAGER_DATABASE_URL || '').trim() ? 'MANAGER_DATABASE_URL' : 'DATABASE_URL';
 
   return {
     token,
     supportGuildId,
     databaseUrl,
+    databaseSource,
     encryptionKey: String(env.MANAGER_ENCRYPTION_KEY || '').trim(),
     ownerIds: parseIdList(env.MANAGER_OWNER_IDS),
     staffUserIds: parseIdList(env.MANAGER_STAFF_USER_IDS),
@@ -70,6 +79,7 @@ export function loadManagerConfig(env = process.env) {
 /** The required variables that are missing, for a clear startup failure. */
 export function missingManagerEnvironment(env = process.env) {
   return REQUIRED_VARIABLES.filter((name) => {
+    if (name === 'MANAGER_DATABASE_URL') return !resolveDatabaseUrl(env);
     if (name === 'MANAGER_OWNER_IDS') return parseIdList(env[name]).length === 0;
     return !String(env[name] || '').trim();
   });
@@ -88,6 +98,7 @@ export function describeManagerConfig(config) {
     owners: config.ownerIds.length,
     staffUsers: config.staffUserIds.length,
     staffRoles: config.staffRoleIds.length,
+    databaseSource: config.databaseSource,
     recoveryTimeoutMs: config.recoveryTimeoutMs,
     defaultCooldownSeconds: config.defaultCooldownSeconds,
   };

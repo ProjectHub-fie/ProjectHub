@@ -73,7 +73,8 @@ that a helper under `api/` must not be named `test*` whatever the ignore file sa
 - `manager-*.test.mjs` — the support-server manager (see below). No gateway and
   no database: the restart controller runs against the real memory store, the
   real service and the real WispByte adapter with an injected clock, and the
-  Postgres store test is skipped unless `MANAGER_DATABASE_URL` is set.
+  Postgres store test is skipped unless a scratch database URL is set
+  (`MANAGER_DATABASE_URL` wins over `DATABASE_URL`).
 
 ### The test-runner console
 
@@ -283,13 +284,16 @@ change to one that is not made to the other fails.
 
 `manager/` is an internal support-server tool, not a PrimeBot feature. It is a
 standalone Discord process with its own application token (`MANAGER_BOT_TOKEN`),
-its own long-lived gateway connection, its own package and its own Postgres
-database (`MANAGER_DATABASE_URL`). It imports no managed bot, no `api/` route and
-no application database; the only shared file is the pure
-`api/_lib/db-url.js` normaliser. That is what lets it answer while ProjectHub,
-PrimeBot or any managed node is completely stopped, which is the only situation
-in which it matters. Do not add it to `bot/`, the dashboard, the website or any
-public help text.
+its own long-lived gateway connection and its own package. Its `manager_*`
+tables (bots, nodes, operations, status, audit, confirmations) live in a
+Postgres database whose connection string is `MANAGER_DATABASE_URL` when set,
+else `DATABASE_URL` — only `lib/config.js` (`resolveDatabaseUrl`) reads either,
+and SQL in the store targets only `manager_*` tables. It imports no managed bot
+and no `api/` route; the only shared file is the pure `api/_lib/db-url.js`
+normaliser. That is what lets it answer while ProjectHub, PrimeBot or any
+managed node is completely stopped, which is the only situation in which it
+matters. Do not add it to `bot/`, the dashboard, the website or any public help
+text.
 
 **Scope is one guild.** `SUPPORT_GUILD_ID` is required and has no default. The
 commands are registered with `Routes.applicationGuildCommands` against that
@@ -357,8 +361,9 @@ changes the result.
 `manager/README.md` is the operational document and the provider support report.
 Keep it out of public surfaces: `tests/manager-commands.test.mjs` asserts the
 public bot help text and the root README do not mention these commands, that the
-manager imports no `bot/` module, reads no `process.env.DATABASE_URL`, and
-depends only on its own four packages.
+manager imports no `bot/` module, reads both database-URL env vars only inside
+`lib/config.js`, targets only `manager_*` tables, and depends only on its own
+four packages.
 
 ## Auth architecture
 
@@ -772,9 +777,11 @@ role sync.
 
 ## The support-server manager (`manager/`) is a separate process
 - Independent Discord process (`manager/index.js`) with its own token
-  (`MANAGER_BOT_TOKEN`), own Postgres (`MANAGER_DATABASE_URL`), own encryption
-  key. It imports no managed bot and no application database; it never touches
-  `bot/` or the website tree except the pure `api/_lib/db-url.js` normaliser.
+  (`MANAGER_BOT_TOKEN`) and own encryption key. Its `manager_*` tables live in
+  the database named by `MANAGER_DATABASE_URL` or, when unset, `DATABASE_URL`
+  (`lib/config.js` `resolveDatabaseUrl`); it imports no managed bot and touches
+  no application table — it never touches `bot/` or the website tree except the
+  pure `api/_lib/db-url.js` normaliser.
 - Exposes exactly one slash command, `/bot` (`manager/lib/commands.js`), with
   subcommands `list`, `info`, `status`, `stats`, `ping`, `nodes`, `logs`,
   `audit`, `start`, `restart`, `reset`, `register`, `unregister`. It is
@@ -808,6 +815,6 @@ role sync.
   report say exactly which provider can and cannot start a stopped node.
 - Tests: `tests/manager-*.test.mjs`, no gateway/database needed (memory store +
   fake clock). Run with `node --test --test-force-exit tests/manager-*.test.mjs`;
-  the Postgres store test needs a scratch `MANAGER_DATABASE_URL`. `npm run
-  test:unit` already includes all manager files; the full `npm test` needs a
-  real `DATABASE_URL` for auth flows.
+  the Postgres store test needs a scratch database URL (`MANAGER_DATABASE_URL`
+  wins over `DATABASE_URL`). `npm run test:unit` already includes all manager
+  files; the full `npm test` needs a real `DATABASE_URL` for auth flows.

@@ -14,11 +14,16 @@ support guild and the caller's grants.
 
 ## Why it is separate
 
-The manager has its own Discord application, its own gateway connection, its own
-token, and its own Postgres database (`MANAGER_DATABASE_URL`). It imports no
-managed bot, no application route and no application database. That is what lets
-it answer while ProjectHub, PrimeBot or any other managed bot is offline, which
-is the only situation in which it is useful.
+The manager has its own Discord application, its own gateway connection and its
+own token. It imports no managed bot and no application route — that is what
+lets it answer while ProjectHub, PrimeBot or any other managed bot is offline.
+
+Its own `manager_*` tables (bots, nodes, operations, status, audit,
+confirmations) live in a Postgres database whose connection string comes from
+`MANAGER_DATABASE_URL` when set, otherwise from the application's `DATABASE_URL`.
+All tables are namespaced `manager_*`, so sharing a Postgres cluster is safe and
+is the supported way to manage bots remotely from any host that carries the
+standard connection string.
 
 ```
 Discord (support guild only)
@@ -30,8 +35,8 @@ manager/index.js ──► manager/lib/controller.js ──► adapter registry
         │                    │                       ├─ wispbyte
         │                    │                       └─ manual
         │                    ▼
-        └──────────► MANAGER_DATABASE_URL (own database:
-                     bots, nodes, operations, status, audit, confirmations)
+        └──────────► DATABASE_URL / MANAGER_DATABASE_URL
+                     (manager_* tables only)
 ```
 
 ## Hosting-provider support
@@ -103,9 +108,10 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 2. Invite it to the PrimeBot support server with the `applications.commands`
    and `bot` scopes. It needs no message-content intent — only `Guilds`, which
    is what slash commands require.
-3. Create a Postgres database for the manager. Do not point
-   `MANAGER_DATABASE_URL` at the ProjectHub database or at a managed bot's
-   database. Tables are created lazily on first boot:
+3. Point the manager at a Postgres database. `DATABASE_URL` (the application
+   connection string) works because every manager table is namespaced
+   `manager_*`; set `MANAGER_DATABASE_URL` only if you want the manager on its
+   own database. Tables are created lazily on first boot:
    `manager_bots`, `manager_nodes`, `manager_operations`, `manager_node_status`,
    `manager_audit_log`, `manager_confirmations`.
 4. Install and start from the repository (the manager reuses only the pure
@@ -128,7 +134,8 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 | --- | --- | --- |
 | `MANAGER_BOT_TOKEN` | yes | The manager application's bot token |
 | `SUPPORT_GUILD_ID` | yes | The only guild where commands may run |
-| `MANAGER_DATABASE_URL` | yes | The manager's own Postgres database |
+| `MANAGER_DATABASE_URL` | no¹ | Manager's own Postgres database; overrides `DATABASE_URL` when set |
+| `DATABASE_URL` | no¹ | The application Postgres connection string, used when `MANAGER_DATABASE_URL` is unset (manager tables are `manager_*`) |
 | `MANAGER_ENCRYPTION_KEY` | yes | 32-byte hex/base64 key (or a stable passphrase, hashed once) |
 | `MANAGER_OWNER_IDS` | yes | Comma-separated Discord user ids allowed to register/remove bots |
 | `MANAGER_STAFF_USER_IDS` | no | Comma-separated user ids granted operate + read on every bot |
@@ -142,6 +149,8 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 | `MANAGER_CONFIRMATION_TTL_MS` | no | Confirmation lifetime, `120000` |
 | `MANAGER_ALERT_CHANNEL_ID` | no | Support channel that also receives restart/reset failures (including recovery timeouts); `allowed_mentions` is pinned off |
 | `MANAGER_STATUS_CONCURRENCY` | no | How many nodes `/bot list` probes at once, `4` |
+
+¹ Exactly one of `DATABASE_URL` or `MANAGER_DATABASE_URL` is required.
 
 Nothing secret belongs in a tracked file. Changing `MANAGER_ENCRYPTION_KEY`
 makes every stored node credential unreadable; rotate the credentials with it.
@@ -163,9 +172,10 @@ Re-registering the same `bot-name` updates the metadata. Then apply node
 configuration from a trusted machine:
 
 ```bash
-MANAGER_DATABASE_URL='postgres://...' \
+DATABASE_URL='postgres://...' \
 MANAGER_ENCRYPTION_KEY='...' \
   node manager/scripts/register-bot.mjs --file manager/registry.example.json
+# (MANAGER_DATABASE_URL overrides DATABASE_URL when both are set.)
 ```
 
 `registry.example.json` shows the accepted shape. A node may carry:
@@ -295,5 +305,6 @@ stopped.
 The Postgres store test runs only when a scratch database is provided:
 
 ```bash
-MANAGER_DATABASE_URL='postgres://...' node --test --test-force-exit tests/manager-store-postgres.test.mjs
+DATABASE_URL='postgres://...' node --test --test-force-exit tests/manager-store-postgres.test.mjs
+# (or set MANAGER_DATABASE_URL instead; it wins over DATABASE_URL)
 ```

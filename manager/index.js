@@ -122,11 +122,13 @@ export async function main(env = process.env) {
   const config = loadManagerConfig(env);
   guardConsole([config.token, config.encryptionKey, databasePassword(config.databaseUrl)]);
 
+  const configSummary = describeManagerConfig(config);
   console.log('[manager] ---- startup ----');
-  console.log('[manager] support guild:', describeManagerConfig(config).supportGuildId);
+  console.log('[manager] support guild:', configSummary.supportGuildId);
   console.log(
     `[manager] owners: ${config.ownerIds.length}, global staff users: ${config.staffUserIds.length}, global staff roles: ${config.staffRoleIds.length}`,
   );
+  console.log(`[manager] manager tables resolve via: ${configSummary.databaseSource}`);
 
   const secretBox = createSecretBox(config.encryptionKey);
   const store = createPostgresStore({ databaseUrl: config.databaseUrl, secretBox });

@@ -5,8 +5,10 @@
  *   - the commands are guild-only and registered against one guild, never
  *     globally;
  *   - no embed can leak a credential, a URL or an `undefined`;
- *   - the manager imports no managed bot, no application database, and no
- *     project dependency, so a stopped ProjectHub cannot stop it.
+ *   - the manager imports no managed bot and touches no application table
+ *     (only `config.js` resolves the connection string, which may come from
+ *     `DATABASE_URL`), and no project dependency, so a stopped ProjectHub
+ *     cannot stop it.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -136,6 +138,31 @@ test('the support guild, owner list and encryption key have no default', async (
   assert.deepEqual(missingManagerEnvironment(withoutKey), ['MANAGER_ENCRYPTION_KEY']);
 });
 
+test('no database URL at all is refused, but DATABASE_URL alone is enough', async () => {
+  const { loadManagerConfig, missingManagerEnvironment } = await import('../manager/lib/config.js');
+  const base = {
+    MANAGER_BOT_TOKEN: 'token',
+    SUPPORT_GUILD_ID: '111111111111111111',
+    MANAGER_ENCRYPTION_KEY: 'key',
+    MANAGER_OWNER_IDS: '333333333333333333',
+  };
+
+  assert.deepEqual(missingManagerEnvironment(base), ['MANAGER_DATABASE_URL']);
+
+  const fromApp = loadManagerConfig({ ...base, DATABASE_URL: 'postgres://app.example/db' });
+  assert.equal(fromApp.databaseUrl, 'postgres://app.example/db');
+  assert.equal(fromApp.databaseSource, 'DATABASE_URL');
+  assert.deepEqual(missingManagerEnvironment({ ...base, DATABASE_URL: 'postgres://app.example/db' }), []);
+
+  const override = loadManagerConfig({
+    ...base,
+    DATABASE_URL: 'postgres://app.example/db',
+    MANAGER_DATABASE_URL: 'postgres://dedicated.example/db',
+  });
+  assert.equal(override.databaseUrl, 'postgres://dedicated.example/db');
+  assert.equal(override.databaseSource, 'MANAGER_DATABASE_URL');
+});
+
 test('button ids carry only a confirmation id and round-trip', () => {
   const rows = buildConfirmComponents(COMPONENT_KIND.RESTART, 'abc-123');
   const customIds = rows[0].components.map((component) => component.custom_id);
@@ -196,21 +223,35 @@ test('the public bot help menu is unchanged', () => {
   assert.doesNotMatch(helpBlock, /restart|status-all|register-bot|unregister-bot|manager/i);
 });
 
-test('the manager imports no managed bot and no application database', () => {
+test('the manager imports no managed bot and owns every table it touches', () => {
   const files = walk(resolve(root, 'manager')).filter((file) => file.endsWith('.js') || file.endsWith('.mjs'));
   assert.ok(files.length > 10);
+
+  const appTables = /\b(?:admin_credentials|mail_messages|mail_threads|mail_attachments|mail_drafts|mail_templates|mail_signatures|mail_notifications|mail_audit_log|push_subscriptions|project_requests|verified_projects|drizzle)\b/;
   for (const file of files) {
     const relative = file.slice(root.length + 1).split('\\').join('/');
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /from\s+['"][^'"]*\bbot\//, `${relative} imports a managed bot`);
-    assert.doesNotMatch(text, /process\.env\.DATABASE_URL/, `${relative} reads the application database`);
-    assert.doesNotMatch(text, /process\.env\.MANAGER_DATABASE_URL\s*\|\|/, `${relative} falls back to a database URL`);
+    // The connection string may come from DATABASE_URL, but only config.js is
+    // allowed to resolve it; the rest of the manager must stay decoupled.
+    if (!relative.endsWith('lib/config.js')) {
+      assert.doesNotMatch(text, /process\.env\.(?:MANAGER_)?DATABASE_URL/, `${relative} reads a database URL`);
+      assert.doesNotMatch(text, /from\s+['"][^'"]*\bapi\/(?!_lib\/db-url\.js)/, `${relative} imports from the website`);
+    }
+    assert.doesNotMatch(text, appTables, `${relative} references an application table`);
 
     const apiImports = [...text.matchAll(/from\s+'(?:\.\.\/)+api\/([^']+)'/g)].map((match) => match[1]);
     for (const imported of apiImports) {
       assert.equal(imported, '_lib/db-url.js', `${relative} imports ${imported} from the website`);
     }
   }
+
+  // Every SQL statement in the Postgres store targets a manager_* table, so the
+  // manager can share a Postgres cluster without touching application rows.
+  const store = source('manager/lib/store-postgres.js');
+  const sqlTargets = [...store.matchAll(/(?:CREATE TABLE(?: IF NOT EXISTS)?|INSERT INTO|INTO|FROM|UPDATE|DELETE FROM|REFERENCES|ON)[ \n]+([a-z_][a-z0-9_]*)/g)].map((match) => match[1]);
+  const foreignTables = sqlTargets.filter((table) => !table.startsWith('manager_'));
+  assert.deepEqual(foreignTables, [], 'store targets a non-manager_* table');
 });
 
 test('the manager package carries only its own runtime dependencies', () => {
