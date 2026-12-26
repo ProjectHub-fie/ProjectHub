@@ -1,6 +1,7 @@
 /**
  * Slash command definitions and component ids.
  *
+ * The moderator center exposes exactly one command — `/bot` — with subcommands.
  * These are the raw application-command objects, not `SlashCommandBuilder`
  * instances, so the definitions are importable by the tests without discord.js
  * and the guild-only flags are visible in one place. `dm_permission: false` and
@@ -10,17 +11,38 @@
  *
  * Registration itself is always against `SUPPORT_GUILD_ID` only
  * (`Routes.applicationGuildCommands`). Nothing here is ever registered globally.
+ *
+ * Options are named `bot-name` / `node-name` and autocomplete from the
+ * registered registry. Autocomplete is a convenience, never a security
+ * boundary: the service re-validates every bot/node combination on the backend.
  */
 
 export const EPHEMERAL = 64;
 
-export const COMMAND_NAMES = ['restart', 'status', 'status-all', 'register-bot', 'unregister-bot', 'audit'];
+export const COMMAND_NAME = 'bot';
+export const COMMAND_NAMES = [COMMAND_NAME];
+
+/** Read-only subcommands: any moderator may run them once authorized. */
+export const READ_SUBCOMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs'];
+/** Operational subcommands: require an operational (not just read-only) grant. */
+export const OPERATE_SUBCOMMANDS = ['start', 'restart', 'reset'];
+/** Owner-only subcommands. */
+export const OWNER_SUBCOMMANDS = ['register', 'unregister'];
+
+export const SUBCOMMANDS = [
+  ...READ_SUBCOMMANDS,
+  ...OPERATE_SUBCOMMANDS,
+  'audit',
+  ...OWNER_SUBCOMMANDS,
+];
 
 const GUILD_ONLY = {
   dm_permission: false,
   contexts: [0],
   default_member_permissions: null,
 };
+
+const SUBCOMMAND = { type: 1 };
 
 function stringOption(name, description, { required = false, autocomplete = false, maxLength = null } = {}) {
   const option = { type: 3, name, description, required };
@@ -36,59 +58,44 @@ function integerOption(name, description, { required = false, min = null, max = 
   return option;
 }
 
+export function botNameOption({ required = false, autocomplete = true } = {}) {
+  return stringOption('bot-name', 'Registered ProjectHub bot, e.g. primebot', { required, autocomplete, maxLength: 32 });
+}
+
+export function nodeNameOption({ required = true, autocomplete = true } = {}) {
+  return stringOption('node-name', 'Node assigned to the selected bot, e.g. sn1', { required, autocomplete, maxLength: 32 });
+}
+
 export function commandDefinitions() {
   return [
     {
       ...GUILD_ONLY,
-      name: 'restart',
-      description: 'Restart a managed bot node, or every node sequentially.',
+      name: COMMAND_NAME,
+      description: 'ProjectHub bot moderator center: monitor and manage registered ProjectHub bots.',
       options: [
-        stringOption('bot', 'Registered bot id', { required: true, autocomplete: true, maxLength: 32 }),
-        stringOption('node', 'Node id, or "all"', { required: true, autocomplete: true, maxLength: 32 }),
-        stringOption('reason', 'Why this restart is needed (audited)', { maxLength: 200 }),
-      ],
-    },
-    {
-      ...GUILD_ONLY,
-      name: 'status',
-      description: 'Show the health of one managed bot and its nodes.',
-      options: [stringOption('bot', 'Registered bot id', { required: true, autocomplete: true, maxLength: 32 })],
-    },
-    {
-      ...GUILD_ONLY,
-      name: 'status-all',
-      description: 'Show the health of every bot you are authorized to manage.',
-      options: [],
-    },
-    {
-      ...GUILD_ONLY,
-      name: 'register-bot',
-      description: 'Register or update a managed bot (owner only).',
-      options: [
-        stringOption('bot_id', 'Stable slug, e.g. primebot', { required: true, maxLength: 32 }),
-        stringOption('bot_name', 'Display name', { required: true, maxLength: 80 }),
-        stringOption('discord_application_id', 'Discord application id', { required: true, maxLength: 20 }),
-        stringOption('hosting_provider', 'Hosting provider slug, e.g. wispbyte', { required: true, maxLength: 40 }),
-        stringOption('management_adapter', 'Adapter id, e.g. docker-engine', { required: true, maxLength: 32 }),
-        stringOption('nodes', 'Comma-separated node ids, e.g. sn1,sn2,sn3', { maxLength: 200 }),
-        stringOption('authorized_roles', 'Comma-separated role ids allowed to restart this bot', { maxLength: 500 }),
-        stringOption('authorized_users', 'Comma-separated user ids allowed to restart this bot', { maxLength: 500 }),
-        integerOption('cooldown_seconds', 'Minimum seconds between restarts', { min: 0, max: 86400 }),
-      ],
-    },
-    {
-      ...GUILD_ONLY,
-      name: 'unregister-bot',
-      description: 'Remove a managed bot and its nodes (owner only).',
-      options: [stringOption('bot_id', 'Registered bot id', { required: true, autocomplete: true, maxLength: 32 })],
-    },
-    {
-      ...GUILD_ONLY,
-      name: 'audit',
-      description: 'Show recent restart and registry audit entries (support staff only).',
-      options: [
-        stringOption('bot', 'Filter to one bot', { autocomplete: true, maxLength: 32 }),
-        integerOption('limit', 'How many entries', { min: 1, max: 50 }),
+        { ...SUBCOMMAND, name: 'list', description: 'List registered ProjectHub bots and their current status.', options: [] },
+        { ...SUBCOMMAND, name: 'info', description: 'Bot details, assigned nodes, runtime and configuration.', options: [botNameOption({ required: true })] },
+        { ...SUBCOMMAND, name: 'status', description: 'Current online/offline state and health per node.', options: [botNameOption({ required: true })] },
+        { ...SUBCOMMAND, name: 'stats', description: 'Runtime and performance statistics (CPU, RAM, uptime, connectivity).', options: [botNameOption({ required: true })] },
+        { ...SUBCOMMAND, name: 'ping', description: 'Check controller connectivity and latency.', options: [botNameOption({ required: true })] },
+        { ...SUBCOMMAND, name: 'nodes', description: 'The selected bot’s nodes and their individual statuses.', options: [botNameOption({ required: true })] },
+        { ...SUBCOMMAND, name: 'logs', description: 'Recent runtime errors and operational logs.', options: [botNameOption({ required: true }), integerOption('limit', 'How many log lines', { min: 1, max: 50 })] },
+        { ...SUBCOMMAND, name: 'start', description: 'Start one offline node through its hosting controller.', options: [botNameOption({ required: true }), nodeNameOption()] },
+        { ...SUBCOMMAND, name: 'restart', description: 'Restart exactly one node of one bot.', options: [botNameOption({ required: true }), nodeNameOption(), stringOption('reason', 'Why (audited)', { maxLength: 200 })] },
+        { ...SUBCOMMAND, name: 'reset', description: 'Controlled recovery/reset of one node (confirmation required).', options: [botNameOption({ required: true }), nodeNameOption(), stringOption('reason', 'Why (audited)', { maxLength: 200 })] },
+        { ...SUBCOMMAND, name: 'audit', description: 'Recent operations and audit history.', options: [botNameOption({ required: false, autocomplete: true }), integerOption('limit', 'How many entries', { min: 1, max: 50 })] },
+        { ...SUBCOMMAND, name: 'register', description: 'Register or update a managed bot (owner only).', options: [
+          stringOption('bot-name', 'Stable slug, e.g. primebot', { required: true, maxLength: 32 }),
+          stringOption('bot_name', 'Display name', { required: true, maxLength: 80 }),
+          stringOption('discord_application_id', 'Discord application id', { required: true, maxLength: 20 }),
+          stringOption('hosting_provider', 'Provider slug, e.g. docker', { required: true, maxLength: 40 }),
+          stringOption('management_adapter', 'Adapter id, e.g. docker-engine', { required: true, maxLength: 32 }),
+          stringOption('nodes', 'Comma-separated node ids, e.g. sn1,sn2,sn3', { maxLength: 200 }),
+          stringOption('authorized_roles', 'Role ids allowed to manage this bot', { maxLength: 500 }),
+          stringOption('authorized_users', 'User ids allowed to manage this bot', { maxLength: 500 }),
+          integerOption('cooldown_seconds', 'Minimum seconds between operations', { min: 0, max: 86400 }),
+        ] },
+        { ...SUBCOMMAND, name: 'unregister', description: 'Remove a managed bot and its nodes (owner only).', options: [botNameOption({ required: true, autocomplete: true })] },
       ],
     },
   ];
@@ -96,6 +103,7 @@ export function commandDefinitions() {
 
 export const COMPONENT_KIND = {
   RESTART: 'restart',
+  RESET: 'reset',
   UNREGISTER: 'unregister',
 };
 
@@ -107,11 +115,12 @@ export const COMPONENT_KIND = {
  * button is not a signed capability that could be edited into another target.
  */
 export function buildConfirmComponents(kind, jti, { disabled = false } = {}) {
+  const label = kind === COMPONENT_KIND.UNREGISTER ? 'Remove bot' : kind === COMPONENT_KIND.RESET ? 'Confirm reset' : 'Confirm restart';
   return [
     {
       type: 1,
       components: [
-        { type: 2, style: 4, label: kind === COMPONENT_KIND.UNREGISTER ? 'Remove bot' : 'Confirm restart', custom_id: `mgr:${kind}:confirm:${jti}`, disabled },
+        { type: 2, style: 4, label, custom_id: `mgr:${kind}:confirm:${jti}`, disabled },
         { type: 2, style: 2, label: 'Cancel', custom_id: `mgr:${kind}:cancel:${jti}`, disabled },
       ],
     },
@@ -122,7 +131,7 @@ export function parseButtonId(customId) {
   const parts = String(customId || '').split(':');
   if (parts.length !== 4 || parts[0] !== 'mgr') return null;
   const [, kind, decision, jti] = parts;
-  if (![COMPONENT_KIND.RESTART, COMPONENT_KIND.UNREGISTER].includes(kind)) return null;
+  if (![COMPONENT_KIND.RESTART, COMPONENT_KIND.RESET, COMPONENT_KIND.UNREGISTER].includes(kind)) return null;
   if (!['confirm', 'cancel'].includes(decision)) return null;
   if (!jti || jti.length > 80) return null;
   return { kind, decision, jti };
@@ -135,6 +144,11 @@ export function parseNodeList(value) {
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
   return [...new Set(list)].map((nodeId) => ({ nodeId }));
+}
+
+/** The subcommand name of an interaction, without discord.js types. */
+export function subcommandOf(interaction) {
+  return interaction?.options?.getSubcommand?.() ?? null;
 }
 
 /** Reads an option from a chat-input interaction without discord.js types. */

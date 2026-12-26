@@ -266,17 +266,30 @@ export function nodeReadiness(node = {}, bot = {}) {
     if (!config.dockerHost) issues.push('missing_docker_host');
   }
 
+  const isDocker = adapter === 'docker-engine';
+  const nodeCooldown = numberOrNull(node?.config?.cooldownSeconds) ?? numberOrNull(bot?.cooldownSeconds);
   return {
     adapter,
+    nodeId: node.nodeId ?? null,
     monitoring: Boolean(config.healthUrl),
     identityConfigured: Boolean(config.expectedApplicationId || config.expectedBotId),
     issues,
+    cooldownSeconds: nodeCooldown,
     // Adapter capability is reported separately from readiness: WispByte has no
     // external restart at all, while an HTTP node simply has not been given a
-    // restart URL yet.
-    externalRestartAdapter: adapter === 'docker-engine',
+    // restart URL yet. Start/reset/stats/logs exist today only on docker-engine,
+    // whose Engine API implements them; the others report unsupported honestly.
     gracefulRestartAdapter: adapter === 'http-graceful',
+    externalRestartAdapter: isDocker,
+    externalStartAdapter: isDocker,
+    resetSupported: isDocker,
+    statsSupported: isDocker,
+    logsSupported: isDocker,
   };
+}
+
+function numberOrNull(value) {
+  return value == null || value === '' ? null : Number(value);
 }
 
 /**

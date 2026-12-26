@@ -16,7 +16,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { authorizeCommand } from './authz.js';
-import { canUseGracefulRestart, combineHealthSignals, NODE_STATE, NODE_STATE_LABELS, FAILURE_LAYER } from './health.js';
+import { canUseGracefulRestart, combineHealthSignals, readHealthMetrics, NODE_STATE, NODE_STATE_LABELS, FAILURE_LAYER } from './health.js';
 import { nodeReadiness } from './registry-logic.js';
 import { DuplicateOperationError } from './store-memory.js';
 
@@ -89,9 +89,16 @@ export async function probeNode({ bot, node, adapters, timeoutMs = DEFAULT_HEALT
     expectedBotId: node.config?.expectedBotId || null,
   });
 
+  // `metrics` is a curated subset of the health body's optional statistics
+  // (never the body itself — it is an operator-supplied endpoint and may hold
+  // anything), plus the round-trip latency of the probe for `/bot ping`.
+  const metrics = readHealthMetrics(probe.body);
+
   return {
     ...combined,
     adapter: adapter.id,
+    probe: { elapsedMs: probe.elapsedMs ?? null, configured: probe.configured },
+    metrics,
     status: {
       botId: bot.botId,
       nodeId: node.nodeId,
@@ -128,9 +135,9 @@ function nodeCooldownSeconds(bot, node, config) {
  *
  * Returns the node when valid so the caller does not look it up twice.
  */
-async function checkPreconditions({ store, config, bot, nodeId, actor, now, ignoreCooldown = false }) {
+async function checkPreconditions({ store, config, bot, nodeId, actor, now, ignoreCooldown = false, command = 'restart' }) {
   const auth = authorizeCommand({
-    command: 'restart',
+    command,
     guildId: actor?.guildId,
     userId: actor?.userId,
     roleIds: actor?.roleIds || [],
@@ -169,21 +176,88 @@ async function checkPreconditions({ store, config, bot, nodeId, actor, now, igno
   return { ok: true, node, readiness: nodeReadiness(node, bot) };
 }
 
-async function callAdapter(adapter, node, mode, context) {
+async function callAdapter(adapter, node, operation, context) {
+  const fn = operation === 'start' ? adapter.start : operation === 'stop' ? adapter.stop : adapter.restart;
+  if (typeof fn !== 'function') return { ok: false, reason: `${operation}_not_supported` };
   try {
-    return await adapter.restart(node, { ...context, mode });
+    return await fn.call(adapter, node, { ...context, mode: operation });
   } catch {
-    return { ok: false, reason: mode === 'graceful' ? 'graceful_restart_failed' : 'external_restart_failed' };
+    return { ok: false, reason: `${operation}_failed` };
   }
 }
 
+async function abortOperation({ store, actor, operation, bot, node, code, message, reason, state, layer, adapterId, capabilityUnavailable = false }) {
+  await store.completeOperation(operation.id, {
+    state: 'failed',
+    code,
+    mechanism: null,
+    result: { reason, adapter: adapterId, before: state, layer },
+  });
+  await writeAudit(store, actor, {
+    action: operation.action,
+    botId: bot.botId,
+    nodeId: node.nodeId,
+    outcome: 'failed',
+    code,
+    detail: { adapter: adapterId, reason, before: state, layer },
+  });
+  return failure(code, message, {
+    botId: bot.botId,
+    nodeId: node.nodeId,
+    operationId: operation.id,
+    mechanism: null,
+    adapter: adapterId,
+    reason,
+    state,
+    failureLayer: layer,
+    capabilityUnavailable,
+  });
+}
+
+async function finishSucceeded({ store, actor, operation, bot, node, code, message, mechanism, startedAt, attempts, last, now }) {
+  const durationMs = Number(now()) - Number(startedAt);
+  await store.completeOperation(operation.id, {
+    state: 'succeeded',
+    code,
+    mechanism,
+    result: {
+      botId: bot.botId,
+      nodeId: node.nodeId,
+      operationId: operation.id,
+      mechanism,
+      state: last?.state || null,
+      attempts,
+      durationMs,
+      identityVerified: Boolean(last?.identityVerified),
+      identityState: last?.identityState || null,
+    },
+  });
+  await writeAudit(store, actor, {
+    action: operation.action,
+    botId: bot.botId,
+    nodeId: node.nodeId,
+    outcome: 'succeeded',
+    code,
+    detail: { mechanism, attempts, durationMs, state: last?.state || null },
+  });
+  return { ok: true, code, message, botId: bot.botId, nodeId: node.nodeId, operationId: operation.id, mechanism, durationMs };
+}
+
 /**
- * Restarts one node and waits for it to come back.
+ * Runs one operation on one node and waits for it to come back.
  *
  * `operation` is already persisted by the caller, so the duplicate lock exists
  * before the first network call. The operation is marked running here, which
  * makes a crash between "locked" and "finished" visible as a stuck operation
- * rather than a silent restart.
+ * rather than a silent success.
+ *
+ * The mechanism is decided by `action`:
+ *   - `restart`: graceful-first when the node answers, external restart when
+ *     the adapter supports it and the node is stopped;
+ *   - `start`: no-op when the node is already online; otherwise the adapter's
+ *     external `start` (an offline node cannot receive an HTTP request);
+ *   - `reset`: an explicit adapter `stop` then `start`, preserving the
+ *     container, its environment, volumes and config — never a delete.
  */
 async function executeNodeOperation({
   store,
@@ -200,6 +274,7 @@ async function executeNodeOperation({
   recoveryTimeoutMs,
   recoveryPollMs,
   fetchImpl,
+  action = 'restart',
 }) {
   const startedAt = Number(now());
   await store.markOperationRunning(operation.id);
@@ -209,19 +284,11 @@ async function executeNodeOperation({
 
   const adapter = adapters.get(node.adapter || bot.managementAdapter);
   if (!adapter) {
-    await store.completeOperation(operation.id, { state: 'failed', code: 'unknown_adapter' });
-    await writeAudit(store, actor, {
-      action: operation.action,
-      botId: bot.botId,
-      nodeId: node.nodeId,
-      outcome: 'failed',
+    return abortOperation({
+      store, actor, operation, bot, node,
       code: 'unknown_adapter',
-      detail: { layer: FAILURE_LAYER.UNVERIFIED },
-    });
-    return failure('unknown_adapter', `No adapter is registered for ${node.adapter || bot.managementAdapter}.`, {
-      botId: bot.botId,
-      nodeId: node.nodeId,
-      operationId: operation.id,
+      message: `No adapter is registered for ${node.adapter || bot.managementAdapter}.`,
+      reason: 'unknown_adapter', state: before.state, layer: FAILURE_LAYER.UNVERIFIED, adapterId: null,
     });
   }
 
@@ -235,65 +302,97 @@ async function executeNodeOperation({
 
   let attempt = null;
   let mechanism = null;
+  let failedReason = null;
+  let abortCode = null;
+  let abortMessage = null;
 
-  // Graceful first, and only when the node actually answered. `canUseGracefulRestart`
-  // is what keeps a stopped node from being sent an HTTP request.
-  if (adapter.supportsGracefulRestart && canUseGracefulRestart(before)) {
-    attempt = await callAdapter(adapter, node, 'graceful', context);
-    if (attempt?.ok) mechanism = 'graceful';
-  }
-
-  if (!mechanism && adapter.supportsExternalRestart) {
-    // A running node can also be restarted externally; it is the fallback when
-    // the graceful endpoint is missing or rejects the request.
-    attempt = await callAdapter(adapter, node, 'external', context);
-    if (attempt?.ok) mechanism = 'external';
+  if (action === 'start') {
+    if (before.state === NODE_STATE.ONLINE) {
+      return finishSucceeded({
+        store, actor, operation, bot, node,
+        code: 'already_running',
+        message: `${bot.botId}/${node.nodeId} is already online; no additional instance was started.`,
+        mechanism: null, startedAt, attempts: 0, last: before, now,
+      });
+    }
+    if (!adapter.supportsExternalStart) {
+      abortCode = 'start_unsupported';
+      abortMessage = `Starting ${bot.botId}/${node.nodeId} is not supported through adapter ${adapter.id}.`;
+      failedReason = adapter.capabilityReason || 'no_external_start';
+    } else {
+      attempt = await callAdapter(adapter, node, 'start', context);
+      if (attempt?.ok) mechanism = 'start';
+      else {
+        abortCode = 'start_failed';
+        abortMessage = `The start request for ${bot.botId}/${node.nodeId} failed (${attempt?.reason || 'unknown_reason'}).`;
+        failedReason = attempt?.reason || 'start_failed';
+      }
+    }
+  } else if (action === 'reset') {
+    if (!adapter.supportsReset) {
+      abortCode = 'reset_unsupported';
+      abortMessage = `Resetting ${bot.botId}/${node.nodeId} is not supported through adapter ${adapter.id}.`;
+      failedReason = adapter.capabilityReason || 'no_reset_support';
+    } else {
+      const stopped = await callAdapter(adapter, node, 'stop', context);
+      if (!stopped?.ok) {
+        abortCode = 'stop_failed';
+        abortMessage = `The reset of ${bot.botId}/${node.nodeId} failed while stopping the node (${stopped?.reason || 'unknown_reason'}).`;
+        failedReason = stopped?.reason || 'container_stop_failed';
+      } else {
+        await store.saveNodeStatus({
+          ...before.status,
+          state: NODE_STATE.RESTARTING,
+          layer: FAILURE_LAYER.CONTAINER,
+          detail: 'container_stopping',
+          checkedAt: new Date(Number(now())).toISOString(),
+        });
+        attempt = await callAdapter(adapter, node, 'start', context);
+        if (attempt?.ok) mechanism = 'reset';
+        else {
+          abortCode = 'start_failed';
+          abortMessage = `The reset of ${bot.botId}/${node.nodeId} stopped the node but the restart failed (${attempt?.reason || 'unknown_reason'}).`;
+          failedReason = attempt?.reason || 'container_start_failed';
+        }
+      }
+    }
+  } else {
+    // Graceful first, and only when the node actually answered. `canUseGracefulRestart`
+    // is what keeps a stopped node from being sent an HTTP request.
+    if (adapter.supportsGracefulRestart && canUseGracefulRestart(before)) {
+      attempt = await callAdapter(adapter, node, 'graceful', context);
+      if (attempt?.ok) mechanism = 'graceful';
+    }
+    if (!mechanism && adapter.supportsExternalRestart) {
+      attempt = await callAdapter(adapter, node, 'external', context);
+      if (attempt?.ok) mechanism = 'external';
+    }
+    if (!mechanism) {
+      const noCapability = !adapter.supportsExternalRestart && !adapter.supportsGracefulRestart;
+      const stoppedWithoutExternal = !before.reachable && !adapter.supportsExternalRestart;
+      const unsupported = noCapability || stoppedWithoutExternal;
+      abortCode = unsupported ? 'external_restart_unavailable' : 'restart_failed';
+      failedReason = stoppedWithoutExternal
+        ? 'node_unreachable_and_no_external_restart'
+        : adapter.capabilityReason || attempt?.reason || 'restart_not_supported';
+      abortMessage = noCapability
+        ? `External restart is unavailable for ${bot.botId}/${node.nodeId} through adapter ${adapter.id} (${failedReason}).`
+        : stoppedWithoutExternal
+          ? `${bot.botId}/${node.nodeId} is ${NODE_STATE_LABELS[before.state] || before.state} and adapter ${adapter.id} can only restart a reachable process; no external restart mechanism is configured.`
+          : `The restart request for ${bot.botId}/${node.nodeId} failed (${attempt?.reason || 'unknown_reason'}).`;
+    }
   }
 
   if (!mechanism) {
-    // Three distinct situations, because the operator's next action differs:
-    // the adapter has no restart capability at all, the node is stopped and the
-    // adapter can only reach a live process, or a real request was made and was
-    // refused.
-    const noCapability = !adapter.supportsExternalRestart && !adapter.supportsGracefulRestart;
-    const stoppedWithoutExternal = !before.reachable && !adapter.supportsExternalRestart;
-    const unsupported = noCapability || stoppedWithoutExternal;
-    const code = unsupported ? 'external_restart_unavailable' : 'restart_failed';
-    const capabilityReason = stoppedWithoutExternal
-      ? 'node_unreachable_and_no_external_restart'
-      : adapter.capabilityReason || attempt?.reason || 'restart_not_supported';
-    const message = noCapability
-      ? `External restart is unavailable for ${bot.botId}/${node.nodeId} through adapter ${adapter.id} (${capabilityReason}).`
-      : stoppedWithoutExternal
-        ? `${bot.botId}/${node.nodeId} is ${NODE_STATE_LABELS[before.state] || before.state} and adapter ${adapter.id} can only restart a reachable process; no external restart mechanism is configured.`
-        : `The restart request for ${bot.botId}/${node.nodeId} failed (${attempt?.reason || 'unknown_reason'}).`;
-
-    await store.saveNodeStatus({ ...before.status, state: before.state, detail: before.detail });
-    await store.completeOperation(operation.id, {
-      state: 'failed',
-      code,
-      mechanism: null,
-      result: { reason: capabilityReason, adapter: adapter.id, before: before.state, layer: before.layer },
-    });
-    await writeAudit(store, actor, {
-      action: operation.action,
-      botId: bot.botId,
-      nodeId: node.nodeId,
-      outcome: 'failed',
-      code,
-      detail: { adapter: adapter.id, reason: capabilityReason, before: before.state, layer: before.layer },
-    });
-
-    return failure(code, message, {
-      botId: bot.botId,
-      nodeId: node.nodeId,
-      operationId: operation.id,
-      mechanism: null,
-      adapter: adapter.id,
-      reason: capabilityReason,
+    return abortOperation({
+      store, actor, operation, bot, node,
+      code: abortCode,
+      message: abortMessage,
+      reason: failedReason,
       state: before.state,
-      failureLayer: before.layer,
-      capabilityUnavailable: unsupported,
+      layer: before.layer,
+      adapterId: adapter.id,
+      capabilityUnavailable: ['start_unsupported', 'reset_unsupported', 'external_restart_unavailable', 'manual_restart_required'].includes(abortCode),
     });
   }
 
@@ -312,7 +411,7 @@ async function executeNodeOperation({
   const durationMs = Number(now()) - startedAt;
   const recovered = last.state === NODE_STATE.ONLINE;
   const identityMismatch = last.state === NODE_STATE.DEGRADED && last.layer === FAILURE_LAYER.IDENTITY;
-  const code = recovered ? 'restarted' : identityMismatch ? 'identity_mismatch' : 'recovery_timeout';
+  const code = recovered ? (action === 'start' ? 'started' : action === 'reset' ? 'reset' : 'restarted') : identityMismatch ? 'identity_mismatch' : 'recovery_timeout';
   const result = {
     botId: bot.botId,
     nodeId: node.nodeId,
@@ -327,11 +426,12 @@ async function executeNodeOperation({
     detail: last.detail || null,
   };
 
+  const verb = action === 'start' ? 'started' : action === 'reset' ? 'reset' : 'restarted';
   let message;
   if (recovered && last.identityVerified) {
-    message = `${bot.botId}/${node.nodeId} restarted via ${mechanism} and is online as the expected bot (${attempts} check${attempts === 1 ? '' : 's'}).`;
+    message = `${bot.botId}/${node.nodeId} ${verb} via ${mechanism} and is online as the expected bot (${attempts} check${attempts === 1 ? '' : 's'}).`;
   } else if (recovered) {
-    message = `${bot.botId}/${node.nodeId} restarted via ${mechanism} and is online, but its identity could not be verified. Configure expectedApplicationId to make this check meaningful.`;
+    message = `${bot.botId}/${node.nodeId} ${verb} via ${mechanism} and is online, but its identity could not be verified. Configure expectedApplicationId to make this check meaningful.`;
   } else if (identityMismatch) {
     message = `${bot.botId}/${node.nodeId} came back, but the health endpoint reports a different bot identity.`;
   } else {
@@ -361,12 +461,20 @@ async function executeNodeOperation({
  *
  * Prompting for confirmation on a request that is already unauthorized, cooling
  * down or blocked by another operation would be theatre. This runs the same
- * checks as the restart itself and creates nothing.
+ * checks as the operation itself and creates nothing.
  */
-export async function previewRestart({ store, config, bot, nodeId, actor = {}, now = Date.now }) {
+export async function previewOperation({
+  store,
+  config,
+  bot,
+  nodeId,
+  actor = {},
+  now = Date.now,
+  action = 'restart',
+}) {
   if (!bot) {
     const auth = authorizeCommand({
-      command: 'restart',
+      command: action,
       guildId: actor?.guildId,
       userId: actor?.userId,
       roleIds: actor?.roleIds || [],
@@ -377,44 +485,17 @@ export async function previewRestart({ store, config, bot, nodeId, actor = {}, n
     return failure('invalid_bot', 'That bot is not registered.');
   }
 
-  if (String(nodeId) === 'all') {
-    const auth = authorizeCommand({
-      command: 'restart',
-      guildId: actor?.guildId,
-      userId: actor?.userId,
-      roleIds: actor?.roleIds || [],
-      config,
-      bot,
-    });
-    if (!auth.allowed) return failure('not_authorized', auth.message, { reason: auth.reason, denied: true });
-    if (bot.enabled === false) return failure('bot_disabled', `${bot.botId} is disabled in the registry.`);
-    if (!(bot.nodes || []).length) return failure('invalid_node', `${bot.botId} has no registered nodes.`);
-
-    const active = await store.findActiveOperationsForBot(bot.botId);
-    if (active.length) {
-      return failure('operation_in_progress', `A ${active[0].action} operation is already running for ${bot.botId}.`, {
-        operation: active[0],
-      });
-    }
-    for (const node of bot.nodes) {
-      const last = await store.lastCompletedOperation(bot.botId, node.nodeId);
-      const remaining = cooldownRemaining(last, nodeCooldownSeconds(bot, node, config), Number(now()));
-      if (remaining > 0) {
-        return failure('cooldown', `${bot.botId}/${node.nodeId} was restarted recently; retry in ${Math.ceil(remaining / 1000)}s.`, {
-          retryAfterMs: remaining,
-          nodeId: node.nodeId,
-        });
-      }
-    }
-    return { ok: true, nodeId: 'all', nodes: bot.nodes, readiness: bot.nodes.map((node) => nodeReadiness(node, bot)) };
-  }
-
-  const pre = await checkPreconditions({ store, config, bot, nodeId, actor, now: Number(now()) });
+  const pre = await checkPreconditions({ store, config, bot, nodeId, actor, now: Number(now()), command: action });
   return pre.ok ? { ...pre, nodeId: pre.node.nodeId } : pre;
 }
 
-/** Single-node restart. Authorization, duplicate and cooldown checks happen first. */
-export async function restartNode({
+/**
+ * Runs one operation (`start` | `restart` | `reset`) on a single node.
+ *
+ * Authorization, duplicate and cooldown checks happen first; the operation row
+ * is created before any network call so the lock exists even while probing.
+ */
+export async function runNodeOperation({
   store,
   adapters,
   config,
@@ -429,12 +510,13 @@ export async function restartNode({
   recoveryPollMs = config?.recoveryPollMs,
   fetchImpl,
   operationId = randomUUID(),
+  action = 'restart',
 }) {
-  const pre = await checkPreconditions({ store, config, bot, nodeId, actor, now: Number(now()) });
+  const pre = await checkPreconditions({ store, config, bot, nodeId, actor, now: Number(now()), command: action });
 
   if (!pre.ok) {
     await writeAudit(store, actor, {
-      action: 'restart',
+      action,
       botId: bot?.botId || null,
       nodeId: nodeId || null,
       outcome: 'denied',
@@ -452,7 +534,7 @@ export async function restartNode({
         botId: bot.botId,
         nodeId: pre.node.nodeId,
         scope: 'node',
-        action: 'restart',
+        action,
         state: 'pending',
         requestedBy: actor.userId || null,
         requestedByTag: actor.tag || null,
@@ -463,14 +545,14 @@ export async function restartNode({
   } catch (error) {
     if (error instanceof DuplicateOperationError) {
       await writeAudit(store, actor, {
-        action: 'restart',
+        action,
         botId: bot.botId,
         nodeId: pre.node.nodeId,
         outcome: 'denied',
         code: 'operation_in_progress',
         detail: { reason: 'duplicate_operation' },
       });
-      return failure('operation_in_progress', `A restart is already running for ${bot.botId}.`, {
+      return failure('operation_in_progress', `A ${action} operation is already running for ${bot.botId}.`, {
         operation: error.active?.[0] || null,
       });
     }
@@ -493,23 +575,39 @@ export async function restartNode({
       recoveryTimeoutMs: recoveryTimeoutMs ?? DEFAULT_RECOVERY_TIMEOUT_MS,
       recoveryPollMs: recoveryPollMs ?? DEFAULT_RECOVERY_POLL_MS,
       fetchImpl,
+      action,
     });
   } catch (error) {
-    await store.completeOperation(operation.id, { state: 'failed', code: 'restart_failed' }).catch(() => {});
+    await store.completeOperation(operation.id, { state: 'failed', code: `${action}_failed` }).catch(() => {});
     await writeAudit(store, actor, {
-      action: 'restart',
+      action,
       botId: bot.botId,
       nodeId: pre.node.nodeId,
       outcome: 'failed',
-      code: 'restart_failed',
+      code: `${action}_failed`,
       detail: { reason: 'unexpected_error' },
     });
-    return failure('restart_failed', `The restart of ${bot.botId}/${pre.node.nodeId} failed unexpectedly.`, {
+    return failure(`${action}_failed`, `The ${action} of ${bot.botId}/${pre.node.nodeId} failed unexpectedly.`, {
       botId: bot.botId,
       nodeId: pre.node.nodeId,
       operationId: operation.id,
     });
   }
+}
+
+/** Single-node restart. */
+export function restartNode(options) {
+  return runNodeOperation({ ...options, action: 'restart' });
+}
+
+/** Start an offline node through its hosting controller. */
+export function startNode(options) {
+  return runNodeOperation({ ...options, action: 'start' });
+}
+
+/** Controlled stop-then-start recovery of one node. */
+export function resetNode(options) {
+  return runNodeOperation({ ...options, action: 'reset' });
 }
 
 /**

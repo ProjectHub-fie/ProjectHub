@@ -51,6 +51,10 @@ export function loadManagerConfig(env = process.env) {
     ownerIds: parseIdList(env.MANAGER_OWNER_IDS),
     staffUserIds: parseIdList(env.MANAGER_STAFF_USER_IDS),
     staffRoleIds: parseIdList(env.MANAGER_STAFF_ROLE_IDS),
+    // Read-only moderators can run /bot list, info, status, stats, ping, nodes,
+    // logs and audit; they cannot start, restart or reset.
+    readonlyUserIds: parseIdList(env.MANAGER_READONLY_USER_IDS),
+    readonlyRoleIds: parseIdList(env.MANAGER_READONLY_ROLE_IDS),
     defaultCooldownSeconds: positiveInteger(env.MANAGER_RESTART_COOLDOWN_SECONDS, 60, { min: 0, max: 86400 }),
     healthTimeoutMs: positiveInteger(env.MANAGER_HEALTH_TIMEOUT_MS, 5000, { min: 500, max: 60000 }),
     recoveryTimeoutMs: positiveInteger(env.MANAGER_RECOVERY_TIMEOUT_MS, 180000, { min: 5000, max: 1800000 }),

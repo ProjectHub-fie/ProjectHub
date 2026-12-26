@@ -27,11 +27,16 @@ const STRANGER = '666666666666666666';
 const STAFF_ROLE = '777777777777777777';
 const BOT_ROLE = '888888888888888888';
 
+const READONLY = '999999999999999999';
+const READONLY_ROLE = '101010101010101010';
+
 const config = {
   supportGuildId: GUILD,
   ownerIds: [OWNER],
   staffUserIds: [STAFF],
   staffRoleIds: [STAFF_ROLE],
+  readonlyUserIds: [READONLY],
+  readonlyRoleIds: [READONLY_ROLE],
 };
 
 const bot = {
@@ -60,12 +65,12 @@ test('DMs and every other guild are refused before any role is examined', () => 
   assert.equal(auth('restart', { guildId: null }).reason, DENIAL.DM_NOT_ALLOWED);
   assert.equal(auth('restart', { guildId: null, userId: OWNER }).reason, DENIAL.DM_NOT_ALLOWED);
   assert.equal(auth('restart', { guildId: OTHER_GUILD, userId: OWNER }).reason, DENIAL.WRONG_GUILD);
-  assert.equal(auth('status-all', { guildId: OTHER_GUILD }).reason, DENIAL.WRONG_GUILD);
-  assert.equal(auth('register-bot', { guildId: OTHER_GUILD, userId: OWNER }).reason, DENIAL.WRONG_GUILD);
+  assert.equal(auth('list', { guildId: OTHER_GUILD }).reason, DENIAL.WRONG_GUILD);
+  assert.equal(auth('register', { guildId: OTHER_GUILD, userId: OWNER }).reason, DENIAL.WRONG_GUILD);
 });
 
 test('an unconfigured support guild fails closed', () => {
-  const result = authorizeCommand({ command: 'status-all', guildId: GUILD, userId: OWNER, config: {}, bot });
+  const result = authorizeCommand({ command: 'list', guildId: GUILD, userId: OWNER, config: {}, bot });
   assert.equal(result.allowed, false);
   assert.equal(result.reason, DENIAL.GUILD_NOT_CONFIGURED);
 });
@@ -74,13 +79,13 @@ test('registration and removal are owner-only', () => {
   assert.equal(isOwner(OWNER, config), true);
   assert.equal(isOwner(STAFF, config), false);
 
-  assert.equal(auth('register-bot', { userId: OWNER }).allowed, true);
-  assert.equal(auth('unregister-bot', { userId: OWNER }).allowed, true);
-  assert.equal(auth('register-bot', { userId: STAFF }).reason, DENIAL.OWNER_ONLY);
-  assert.equal(auth('unregister-bot', { userId: MODERATOR }).reason, DENIAL.OWNER_ONLY);
+  assert.equal(auth('register', { userId: OWNER }).allowed, true);
+  assert.equal(auth('unregister', { userId: OWNER }).allowed, true);
+  assert.equal(auth('register', { userId: STAFF }).reason, DENIAL.OWNER_ONLY);
+  assert.equal(auth('unregister', { userId: MODERATOR }).reason, DENIAL.OWNER_ONLY);
 
   // A global staff role is not ownership either.
-  assert.equal(auth('register-bot', { roleIds: [STAFF_ROLE] }).reason, DENIAL.OWNER_ONLY);
+  assert.equal(auth('register', { roleIds: [STAFF_ROLE] }).reason, DENIAL.OWNER_ONLY);
 });
 
 test('restart grants are additive: global staff, global role, per-bot user, per-bot role', () => {
@@ -99,9 +104,23 @@ test('a grant on one bot does not authorize another bot', () => {
   assert.equal(auth('restart', { userId: STAFF, bot: other }).allowed, true, 'global staff still applies');
 });
 
-test('status-all and audit are staff commands, not public ones', () => {
-  assert.equal(auth('status-all', { userId: STAFF, bot: null }).allowed, true);
-  assert.equal(auth('status-all', { userId: STRANGER, bot: null }).allowed, false);
+test('read-only moderators can read every bot but cannot operate', () => {
+  for (const command of ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs', 'audit']) {
+    assert.equal(auth(command, { userId: READONLY }).allowed, true, `${command} must be allowed for a read-only user`);
+    assert.equal(auth(command, { roleIds: [READONLY_ROLE] }).allowed, true, `${command} must be allowed for a read-only role`);
+  }
+  for (const command of ['start', 'restart', 'reset']) {
+    assert.equal(auth(command, { userId: READONLY }).allowed, false, `${command} must be refused for a read-only user`);
+    assert.equal(auth(command, { roleIds: [READONLY_ROLE] }).allowed, false, `${command} must be refused for a read-only role`);
+  }
+  assert.equal(auth('restart', { userId: READONLY, roleIds: [] }).reason, DENIAL.BOT_NOT_AUTHORIZED);
+  assert.equal(auth('start', { userId: READONLY }).reason, DENIAL.BOT_NOT_AUTHORIZED);
+});
+
+test('list and audit are staff commands, not public ones', () => {
+  assert.equal(auth('list', { userId: STAFF, bot: null }).allowed, true);
+  assert.equal(auth('list', { userId: STRANGER, bot: null }).allowed, false);
+  assert.equal(auth('statistics', { userId: OWNER }).allowed, true, 'foreign commands still pass the auth gate for owners');
   assert.equal(auth('audit', { userId: STAFF, bot: null }).allowed, true);
   assert.equal(auth('audit', { userId: MODERATOR, bot }).allowed, true);
   assert.equal(auth('audit', { userId: MODERATOR, bot: null }).allowed, false, 'a per-bot grant is not a global audit grant');

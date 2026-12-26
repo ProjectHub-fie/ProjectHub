@@ -14,9 +14,18 @@
  * Pure module: no I/O, no imports.
  */
 
-export const OWNER_COMMANDS = ['register-bot', 'unregister-bot'];
-export const STAFF_COMMANDS = ['restart', 'status', 'status-all', 'audit'];
+/** Read-only subcommands under `/bot`. A read-only moderator may run these. */
+export const READ_COMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs', 'audit'];
+/** Operational subcommands: start, restart and reset need an operational grant. */
+export const OPERATE_COMMANDS = ['start', 'restart', 'reset'];
+export const OWNER_COMMANDS = ['register', 'unregister'];
+export const STAFF_COMMANDS = ['audit', ...READ_COMMANDS, ...OPERATE_COMMANDS];
 export const MANAGED_COMMANDS = [...OWNER_COMMANDS, ...STAFF_COMMANDS];
+
+/** A subcommand's level: 'read' or 'operate'. Operational needs more than read. */
+export function commandLevel(command) {
+  return READ_COMMANDS.includes(command) ? 'read' : 'operate';
+}
 
 export const DENIAL = {
   GUILD_NOT_CONFIGURED: 'guild_not_configured',
@@ -66,15 +75,25 @@ function intersects(left = [], right = []) {
 }
 
 /**
- * Whether the actor holds a grant for this bot.
+ * Whether the actor holds a grant for this bot at the required level.
  *
- * Grants are additive: the global staff list (users and roles) applies to every
- * managed bot, and the bot's own lists apply to that bot alone. Owners pass
- * everything, but ownership is checked before this function is reached.
+ * Grants are additive and level-aware:
+ *   - the global staff lists (users and roles) grant read and operate on every
+ *     managed bot;
+ *   - the global read-only lists grant *read* only — a read-only moderator
+ *     cannot start, restart or reset anything;
+ *   - a bot's own `authorizedUserIds` / `authorizedRoleIds` grant read and
+ *     operate on that bot alone.
+ *
+ * Ownership is checked before this function is reached.
  */
-export function botGrant(bot, { userId, roleIds = [] }, config = {}) {
+export function botGrant(bot, { userId, roleIds = [] }, config = {}, level = 'read') {
   if (userId && (config.staffUserIds || []).map(String).includes(String(userId))) return { granted: true, via: 'global_user' };
   if (intersects(roleIds, config.staffRoleIds || [])) return { granted: true, via: 'global_role' };
+  if (level === 'read') {
+    if (userId && (config.readonlyUserIds || []).map(String).includes(String(userId))) return { granted: true, via: 'readonly_user' };
+    if (intersects(roleIds, config.readonlyRoleIds || [])) return { granted: true, via: 'readonly_role' };
+  }
   if (bot) {
     if (userId && (bot.authorizedUserIds || []).map(String).includes(String(userId))) return { granted: true, via: 'bot_user' };
     if (intersects(roleIds, bot.authorizedRoleIds || [])) return { granted: true, via: 'bot_role' };
@@ -88,9 +107,12 @@ export function botGrant(bot, { userId, roleIds = [] }, config = {}) {
  * Order matters: guild first, so a stranger's DM is refused as `dm_not_allowed`
  * before anything about their roles is examined. Owner-only commands are then
  * checked before any staff grant, so a moderator cannot register or remove a
- * bot even if they are authorized to restart it.
+ * bot even if they are authorized to restart it. `level` defaults to the
+ * subcommand's own level (`read` for the read-only commands, `operate` for
+ * start/restart/reset), so a read-only moderator is always refused an
+ * operational command on the server side.
  */
-export function authorizeCommand({ command, guildId, userId, roleIds = [], config = {}, bot = null } = {}) {
+export function authorizeCommand({ command, guildId, userId, roleIds = [], config = {}, bot = null, level = null } = {}) {
   if (!config.supportGuildId) return deny(DENIAL.GUILD_NOT_CONFIGURED);
   if (!guildId) return deny(DENIAL.DM_NOT_ALLOWED);
   if (!isSupportGuild(guildId, config.supportGuildId)) return deny(DENIAL.WRONG_GUILD);
@@ -101,24 +123,26 @@ export function authorizeCommand({ command, guildId, userId, roleIds = [], confi
   if (!MANAGED_COMMANDS.includes(command)) return deny(DENIAL.UNKNOWN_COMMAND);
   if (OWNER_COMMANDS.includes(command)) return deny(DENIAL.OWNER_ONLY);
 
-  const grant = botGrant(bot, { userId, roleIds }, config);
+  const effectiveLevel = level || commandLevel(command);
+  const grant = botGrant(bot, { userId, roleIds }, config, effectiveLevel);
   if (grant.granted) return allow(grant.via);
 
-  // A restart is the operation that needs a per-bot grant; saying "not
-  // authorized to manage that bot" is more useful there than a generic refusal.
+  // An operational command is exactly the one that needs a per-bot grant;
+  // saying "not authorized to manage that bot" is more useful there than a
+  // generic refusal.
   return deny(bot ? DENIAL.BOT_NOT_AUTHORIZED : DENIAL.NOT_AUTHORIZED);
 }
 
-/** Whether an actor may see a bot in `/status-all` and `/audit`. */
+/** Whether an actor may see a bot in `/bot list` and `/bot audit`. */
 export function canSeeBot(bot, actor, config) {
   if (isOwner(actor.userId, config)) return true;
-  return botGrant(bot, actor, config).granted;
+  return botGrant(bot, actor, config, 'read').granted;
 }
 
-/** Filters a bot list for a staff member, so one grant does not leak another bot. */
+/** Filters a bot list so one grant does not leak another bot. */
 export function visibleBots(bots = [], actor = {}, config = {}) {
   if (isOwner(actor.userId, config)) return [...bots];
-  return bots.filter((bot) => botGrant(bot, actor, config).granted);
+  return bots.filter((bot) => botGrant(bot, actor, config, 'read').granted);
 }
 
 /** Whether an actor may read the audit log for a bot (or globally). */

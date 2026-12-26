@@ -66,6 +66,10 @@ export function createAdapterRegistry({ adapters = null } = {}) {
           label: adapter.label || adapter.id,
           graceful: Boolean(adapter.supportsGracefulRestart),
           external: Boolean(adapter.supportsExternalRestart),
+          start: Boolean(adapter.supportsExternalStart),
+          reset: Boolean(adapter.supportsReset),
+          stats: Boolean(adapter.supportsStats),
+          logs: Boolean(adapter.supportsLogs),
           reason: adapter.capabilityReason || described.reason || null,
           note: described.note || null,
         };

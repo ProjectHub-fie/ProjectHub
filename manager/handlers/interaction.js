@@ -21,21 +21,31 @@ import {
 } from '../lib/authz.js';
 import {
   buildAuditEmbed,
+  buildBotInfoEmbed,
+  buildLogsEmbed,
   buildNotice,
+  buildNodesEmbed,
+  buildOperationPreviewEmbed,
+  buildOperationResultEmbed,
+  buildPingEmbed,
   buildRegisterResultEmbed,
-  buildRestartPreviewEmbed,
-  buildRestartResultEmbed,
+  buildStatsEmbed,
   buildStatusAllEmbed,
   buildStatusEmbed,
   buildUnregisterConfirmEmbed,
 } from '../lib/embeds.js';
 import {
+  READ_SUBCOMMANDS,
+  OPERATE_SUBCOMMANDS,
+  OWNER_SUBCOMMANDS,
   COMPONENT_KIND,
+  COMMAND_NAME,
   EPHEMERAL,
   buildConfirmComponents,
   optionValue,
   parseButtonId,
   parseNodeList,
+  subcommandOf,
 } from '../lib/commands.js';
 import { parseIdList } from '../lib/config.js';
 
@@ -120,33 +130,51 @@ export async function dispatch(interaction, { service, config, logger = console 
 async function handleCommand(interaction, { service, config }) {
   const actor = actorFromInteraction(interaction);
   const command = interaction.commandName;
+  if (command !== COMMAND_NAME) {
+    return send(interaction, notice('Unknown manager command.', { dangerous: true }));
+  }
 
-  if (command === 'status') return statusCommand(interaction, actor, { service, config });
-  if (command === 'status-all') return statusAllCommand(interaction, actor, { service, config });
-  if (command === 'restart') return restartCommand(interaction, actor, { service, config });
-  if (command === 'register-bot') return registerCommand(interaction, actor, { service, config });
-  if (command === 'unregister-bot') return unregisterCommand(interaction, actor, { service, config });
-  if (command === 'audit') return auditCommand(interaction, actor, { service, config });
-
-  return send(interaction, notice('Unknown manager command.', { dangerous: true }));
+  const subcommand = subcommandOf(interaction) || '';
+  switch (subcommand) {
+    case 'list':
+      return listCommand(interaction, actor, { service, config });
+    case 'info':
+      return infoCommand(interaction, actor, { service, config });
+    case 'status':
+      return statusCommand(interaction, actor, { service, config });
+    case 'stats':
+      return statsCommand(interaction, actor, { service, config });
+    case 'ping':
+      return pingCommand(interaction, actor, { service, config });
+    case 'nodes':
+      return nodesCommand(interaction, actor, { service, config });
+    case 'logs':
+      return logsCommand(interaction, actor, { service, config });
+    case 'start':
+      return startCommand(interaction, actor, { service, config });
+    case 'restart':
+      return restartCommand(interaction, actor, { service, config });
+    case 'reset':
+      return resetCommand(interaction, actor, { service, config });
+    case 'register':
+      return registerCommand(interaction, actor, { service, config });
+    case 'unregister':
+      return unregisterCommand(interaction, actor, { service, config });
+    case 'audit':
+      return auditCommand(interaction, actor, { service, config });
+    default:
+      return send(interaction, notice('Unknown manager command.', { dangerous: true }));
+  }
 }
 
-async function statusCommand(interaction, actor, { service, config }) {
-  const botId = String(optionValue(interaction, 'bot') || '').toLowerCase();
-  const bot = botId ? await service.getBot(botId) : null;
-
-  const auth = authorizeCommand({ command: 'status', ...actor, config, bot });
-  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
-  if (!bot) return send(interaction, notice('That bot is not registered.'));
-
-  await defer(interaction);
-  const status = await service.statusBot(botId);
-  if (!status.ok) return interaction.editReply(notice(status.message));
-  return interaction.editReply({ embeds: [buildStatusEmbed(status)] });
+function botFromOption(interaction, service) {
+  const botId = String(optionValue(interaction, 'bot-name') || '').toLowerCase();
+  return botId ? service.getBot(botId) : Promise.resolve(null);
 }
 
-async function statusAllCommand(interaction, actor, { service, config }) {
-  const auth = authorizeCommand({ command: 'status-all', ...actor, config, bot: null });
+/** `/bot list`: every visible bot and its current summary. */
+async function listCommand(interaction, actor, { service, config }) {
+  const auth = authorizeCommand({ command: 'list', ...actor, config, bot: null });
   if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
 
   await defer(interaction);
@@ -154,9 +182,102 @@ async function statusAllCommand(interaction, actor, { service, config }) {
   return interaction.editReply({ embeds: [buildStatusAllEmbed(result)] });
 }
 
+/** `/bot info`: metadata, readiness, configuration and recent operations. */
+async function infoCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'info', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const info = await service.infoBot(bot.botId);
+  if (!info.ok) return interaction.editReply(notice(info.message));
+  return interaction.editReply({ embeds: [buildBotInfoEmbed(info)] });
+}
+
+/** `/bot status`: current online/offline state and health per node. */
+async function statusCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'status', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const status = await service.statusBot(bot.botId);
+  if (!status.ok) return interaction.editReply(notice(status.message));
+  return interaction.editReply({ embeds: [buildStatusEmbed(status)] });
+}
+
+/** `/bot stats`: live where the adapter reports it, else N/A. */
+async function statsCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'stats', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const stats = await service.statsBot(bot.botId);
+  if (!stats.ok) return interaction.editReply(notice(stats.message));
+  return interaction.editReply({ embeds: [buildStatsEmbed(stats)] });
+}
+
+/** `/bot ping`: controller connectivity and latency. */
+async function pingCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'ping', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const ping = await service.pingBot(bot.botId);
+  if (!ping.ok) return interaction.editReply(notice(ping.message));
+  return interaction.editReply({ embeds: [buildPingEmbed(ping)] });
+}
+
+/** `/bot nodes`: the selected bot's nodes and their individual statuses. */
+async function nodesCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'nodes', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const status = await service.statusBot(bot.botId);
+  if (!status.ok) return interaction.editReply(notice(status.message));
+  return interaction.editReply({ embeds: [buildNodesEmbed(status)] });
+}
+
+/** `/bot logs`: recent runtime output per node, moderator-only. */
+async function logsCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'logs', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  const limit = optionValue(interaction, 'limit') || 10;
+  await defer(interaction);
+  const logs = await service.getBotLogs(bot.botId, { limit });
+  if (!logs.ok) return interaction.editReply(notice(logs.message));
+  return interaction.editReply({ embeds: [buildLogsEmbed(logs)] });
+}
+
+/** `/bot start`: start one offline node; runs immediately, not destructive. */
+async function startCommand(interaction, actor, { service, config }) {
+  const bot = await botFromOption(interaction, service);
+  const nodeId = String(optionValue(interaction, 'node-name') || '').toLowerCase();
+  const auth = authorizeCommand({ command: 'start', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  await defer(interaction);
+  const result = await service.startNodeOperation({ botId: bot.botId, nodeId, actor });
+  return interaction.editReply({ embeds: [buildOperationResultEmbed(result, { action: 'start' })] });
+}
+
+/** `/bot restart`: confirmation-gated single-node restart. */
 async function restartCommand(interaction, actor, { service }) {
-  const botId = String(optionValue(interaction, 'bot') || '').toLowerCase();
-  const nodeId = String(optionValue(interaction, 'node') || '').toLowerCase();
+  const botId = String(optionValue(interaction, 'bot-name') || '').toLowerCase();
+  const nodeId = String(optionValue(interaction, 'node-name') || '').toLowerCase();
   const reason = optionValue(interaction, 'reason') || null;
 
   // `beginRestart` re-authorizes against the per-bot grants and runs the same
@@ -164,19 +285,33 @@ async function restartCommand(interaction, actor, { service }) {
   const started = await service.beginRestart({ botId, nodeId, reason, actor });
   if (!started.ok) return send(interaction, notice(started.message, { dangerous: true }));
 
-  const readiness = started.preview.readiness || [];
-  const nodes = nodeId === 'all' ? started.preview.nodes : [started.preview.node].filter(Boolean);
-  const embed = buildRestartPreviewEmbed({ bot: started.bot, nodeId, nodes, readiness });
+  const nodes = [started.preview.node].filter(Boolean);
+  const embed = buildOperationPreviewEmbed({ bot: started.bot, nodeId, nodes, action: 'restart' });
   const components = buildConfirmComponents(COMPONENT_KIND.RESTART, started.confirmation.jti);
   return send(interaction, { embeds: [embed], components });
 }
 
+/** `/bot reset`: confirmation-gated stop-then-start recovery. */
+async function resetCommand(interaction, actor, { service }) {
+  const botId = String(optionValue(interaction, 'bot-name') || '').toLowerCase();
+  const nodeId = String(optionValue(interaction, 'node-name') || '').toLowerCase();
+  const reason = optionValue(interaction, 'reason') || null;
+
+  const started = await service.beginReset({ botId, nodeId, reason, actor });
+  if (!started.ok) return send(interaction, notice(started.message, { dangerous: true }));
+
+  const nodes = [started.preview.node].filter(Boolean);
+  const embed = buildOperationPreviewEmbed({ bot: started.bot, nodeId, nodes, action: 'reset' });
+  const components = buildConfirmComponents(COMPONENT_KIND.RESET, started.confirmation.jti);
+  return send(interaction, { embeds: [embed], components });
+}
+
 async function registerCommand(interaction, actor, { service, config }) {
-  const auth = authorizeCommand({ command: 'register-bot', ...actor, config, bot: null });
+  const auth = authorizeCommand({ command: 'register', ...actor, config, bot: null });
   if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
 
   const input = {
-    botId: optionValue(interaction, 'bot_id'),
+    botId: optionValue(interaction, 'bot-name'),
     botName: optionValue(interaction, 'bot_name'),
     discordApplicationId: optionValue(interaction, 'discord_application_id'),
     hostingProvider: optionValue(interaction, 'hosting_provider'),
@@ -201,7 +336,7 @@ async function registerCommand(interaction, actor, { service, config }) {
 }
 
 async function unregisterCommand(interaction, actor, { service }) {
-  const botId = String(optionValue(interaction, 'bot_id') || '').toLowerCase();
+  const botId = String(optionValue(interaction, 'bot-name') || '').toLowerCase();
   const started = await service.beginUnregister({ botId, actor });
   if (!started.ok) return send(interaction, notice(started.message, { dangerous: true }));
 
@@ -210,7 +345,7 @@ async function unregisterCommand(interaction, actor, { service }) {
 }
 
 async function auditCommand(interaction, actor, { service }) {
-  const botId = optionValue(interaction, 'bot') || null;
+  const botId = String(optionValue(interaction, 'bot-name') || '') || null;
   const limit = optionValue(interaction, 'limit') || 20;
   const result = await service.listAudit({ botId, actor, limit });
   if (!result.ok) return send(interaction, notice(result.message, { dangerous: true }));
@@ -247,12 +382,14 @@ async function handleButton(interaction, { service, config }) {
 
   await defer(interaction, { update: true });
 
-  if (parsed.kind === COMPONENT_KIND.RESTART) {
-    const result = await service.confirmRestart({ jti: parsed.jti, actor });
-    await maybeAlert(interaction, config, result);
+  if (parsed.kind === COMPONENT_KIND.RESTART || parsed.kind === COMPONENT_KIND.RESET) {
+    const confirmation = await service.store.peekConfirmation(parsed.jti);
+    const action = parsed.kind === COMPONENT_KIND.RESET ? 'reset' : 'restart';
+    const result = await service.confirmOperation({ jti: parsed.jti, actor });
+    await maybeAlert(interaction, config, result, { action: confirmation?.action === 'reset' ? 'reset' : action });
     return interaction.editReply({
-      embeds: [buildRestartResultEmbed(result)],
-      components: buildConfirmComponents(COMPONENT_KIND.RESTART, parsed.jti, { disabled: true }),
+      embeds: [buildOperationResultEmbed(result, { action: confirmation?.action === 'reset' ? 'reset' : action })],
+      components: buildConfirmComponents(parsed.kind, parsed.jti, { disabled: true }),
     });
   }
 
@@ -278,12 +415,12 @@ async function handleButton(interaction, { service, config }) {
  * button. The alert is deliberately a second, independent destination: a failed
  * channel must not change the result of the restart or the reply.
  */
-async function maybeAlert(interaction, config, result) {
+async function maybeAlert(interaction, config, result, { action = 'restart' } = {}) {
   if (!config.alertChannelId || result?.ok) return;
   try {
     const channel = await interaction.client?.channels?.fetch?.(config.alertChannelId);
     if (channel?.isTextBased?.() && String(channel.guildId) === String(config.supportGuildId)) {
-      await channel.send({ embeds: [buildRestartResultEmbed(result)], allowed_mentions: { parse: [] } });
+      await channel.send({ embeds: [buildOperationResultEmbed(result, { action })], allowed_mentions: { parse: [] } });
     }
   } catch {
     // Alerts are best-effort; the audit log and the reply remain the record.
@@ -295,7 +432,9 @@ async function handleAutocomplete(interaction, { service, config }) {
   const focused = interaction.options?.getFocused?.(true) || { name: null, value: '' };
   const query = String(focused.value || '').toLowerCase();
 
-  if (focused.name === 'bot' || focused.name === 'bot_id') {
+  // The moderator center's options are `bot-name` and `node-name`. Autocomplete
+  // is a convenience only; every handler re-validates the pair server-side.
+  if (focused.name === 'bot-name') {
     const bots = await service.listBotsForActor(actor);
     return interaction.respond?.(
       bots
@@ -305,14 +444,13 @@ async function handleAutocomplete(interaction, { service, config }) {
     );
   }
 
-  if (focused.name === 'node') {
-    const botId = String(optionValue(interaction, 'bot') || '').toLowerCase();
+  if (focused.name === 'node-name') {
+    // The sibling option's value is available during autocomplete; it restricts
+    // the suggestions to the selected bot's own nodes.
+    const botId = String(optionValue(interaction, 'bot-name') || '').toLowerCase();
     const bot = botId ? await service.getBot(botId) : null;
     if (!bot || !canSeeBot(bot, actor, config)) return interaction.respond?.([]);
-    const choices = [
-      { name: 'all — every node, sequentially', value: 'all' },
-      ...bot.nodes.map((node) => ({ name: `${node.nodeId} (${node.adapter || bot.managementAdapter})`, value: node.nodeId })),
-    ];
+    const choices = bot.nodes.map((node) => ({ name: `${node.nodeId} (${node.adapter || bot.managementAdapter})`, value: node.nodeId }));
     return interaction.respond?.(choices.filter((choice) => !query || choice.value.includes(query)).slice(0, 25));
   }
 

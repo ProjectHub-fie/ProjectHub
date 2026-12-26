@@ -17,6 +17,7 @@ export async function probeHttpHealth({ url, timeoutMs = DEFAULT_HEALTH_TIMEOUT_
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || DEFAULT_HEALTH_TIMEOUT_MS));
+  const startedAt = Date.now();
 
   try {
     const response = await fetchImpl(url, {
@@ -33,7 +34,7 @@ export async function probeHttpHealth({ url, timeoutMs = DEFAULT_HEALTH_TIMEOUT_
       body = null;
     }
 
-    return { configured: true, ok: response.ok, status: response.status, body, error: null };
+    return { configured: true, ok: response.ok, status: response.status, body, error: null, elapsedMs: Date.now() - startedAt };
   } catch (error) {
     const name = error?.name || 'Error';
     return {
@@ -41,6 +42,7 @@ export async function probeHttpHealth({ url, timeoutMs = DEFAULT_HEALTH_TIMEOUT_
       ok: false,
       status: null,
       body: null,
+      elapsedMs: Date.now() - startedAt,
       error: {
         name,
         code: error?.code || (name === 'AbortError' ? 'ETIMEDOUT' : 'REQUEST_FAILED'),

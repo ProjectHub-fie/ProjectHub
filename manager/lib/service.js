@@ -1,17 +1,18 @@
 /**
- * The manager service: registry writes, status reads and confirmation-gated
- * restarts, assembled from the store and the adapter registry.
+ * The manager service: registry writes, status reads, statistics, and
+ * confirmation-gated operations, assembled from the store and the adapter
+ * registry.
  *
  * The interaction handler is deliberately thin. It parses options and renders
- * embeds; every rule about who may act, what may be restarted and what gets
- * audited lives here or in the controller, so the CLI registration script and
- * the tests use the same code path as Discord.
+ * embeds; every rule about who may act, what may be started/restarted/reset and
+ * what gets audited lives here or in the controller, so the CLI registration
+ * script and the tests use the same code path as Discord.
  */
 import { randomUUID } from 'node:crypto';
 import { authorizeCommand, visibleBots } from './authz.js';
-import { inspectBot, previewRestart, restartAllNodes, restartNode } from './controller.js';
-import { computeUptime, describeStates } from './health.js';
-import { normalizeBotId, normalizeNodeId, publicBotView, validateBotRecord } from './registry-logic.js';
+import { inspectBot, previewOperation, restartAllNodes, restartNode, startNode, resetNode } from './controller.js';
+import { computeUptime, describeStates, dockerStatsToMetrics } from './health.js';
+import { normalizeBotId, normalizeNodeId, nodeReadiness, publicBotView, validateBotRecord } from './registry-logic.js';
 
 function failure(code, message, extra = {}) {
   return { ok: false, code, message, ...extra };
@@ -20,7 +21,7 @@ function failure(code, message, extra = {}) {
 function registrationAuthorization(actor, config) {
   if (actor?.system) return { allowed: true };
   return authorizeCommand({
-    command: 'register-bot',
+    command: 'register',
     guildId: actor?.guildId,
     userId: actor?.userId,
     roleIds: actor?.roleIds || [],
@@ -56,7 +57,7 @@ function mergeNodeInputs(existing, inputNodes) {
 }
 
 function mergeRegistration(existing, input) {
-  // Undefined means "not supplied": a `/register-bot` that only changes the
+  // Undefined means "not supplied": a registration that only changes the
   // authorized roles must not blank the name, provider or node list.
   const supplied = Object.fromEntries(Object.entries(input || {}).filter(([, value]) => value !== undefined));
   return {
@@ -116,13 +117,13 @@ export function createManagerService({
       return store.getBot(normalizeBotId(botId));
     },
 
-    /** `/status-all` input: only the bots the actor may see, already probed. */
+    /** The bots the actor may see, stripped of credentials and URLs. */
     async listBotsForActor(actor) {
       const bots = await store.listBots();
-      return visibleBots(bots, actor, config);
+      return visibleBots(bots, actor, config).map((bot) => publicBotView(bot));
     },
 
-    async registerBot(input, actor = {}, { auditAction = 'register-bot' } = {}) {
+    async registerBot(input, actor = {}, { auditAction = 'register' } = {}) {
       const auth = registrationAuthorization(actor, config);
       if (!auth.allowed) {
         await audit(actor, { action: auditAction, botId: normalizeBotId(input?.botId ?? input?.bot_id ?? input?.id) || null, outcome: 'denied', code: auth.reason });
@@ -166,7 +167,7 @@ export function createManagerService({
       const auth = actor?.system
         ? { allowed: true }
         : authorizeCommand({
-            command: 'unregister-bot',
+            command: 'unregister',
             guildId: actor?.guildId,
             userId: actor?.userId,
             roleIds: actor?.roleIds || [],
@@ -174,7 +175,7 @@ export function createManagerService({
             bot,
           });
       if (!auth.allowed) {
-        await audit(actor, { action: 'unregister-bot', botId: normalizeBotId(botId), outcome: 'denied', code: auth.reason });
+        await audit(actor, { action: 'unregister', botId: normalizeBotId(botId), outcome: 'denied', code: auth.reason });
         return failure('not_authorized', auth.message, { reason: auth.reason, denied: true });
       }
       if (!bot) return failure('invalid_bot', 'That bot is not registered.');
@@ -182,7 +183,7 @@ export function createManagerService({
       const active = await store.findActiveOperationsForBot(bot.botId);
       if (active.length) {
         await audit(actor, {
-          action: 'unregister-bot',
+          action: 'unregister',
           botId: bot.botId,
           outcome: 'denied',
           code: 'operation_in_progress',
@@ -193,7 +194,7 @@ export function createManagerService({
 
       const removed = await store.removeBot(bot.botId);
       await audit(actor, {
-        action: 'unregister-bot',
+        action: 'unregister',
         botId: bot.botId,
         outcome: removed ? 'succeeded' : 'failed',
         code: removed ? 'removed' : 'missing',
@@ -242,7 +243,7 @@ export function createManagerService({
       if (!bots.length) return { ok: true, bots: [], entries: [], summary: 'no bots' };
       const entries = await mapWithConcurrency(bots, config.statusConcurrency, async (bot) => {
         const status = await service.statusBot(bot.botId);
-        return { bot, status };
+        return { bot, status: status.ok ? status : { ok: false, nodes: [], message: status.message } };
       });
       return {
         ok: true,
@@ -252,32 +253,142 @@ export function createManagerService({
       };
     },
 
-    /**
-     * Validates a restart and stores a one-time confirmation.
-     *
-     * Nothing is restarted here. The button the interaction handler renders
-     * carries only the confirmation id; the bot, node, actor and guild are read
-     * back from the database when the button is pressed, so a button cannot be
-     * edited into a different target.
-     */
-    async beginRestart({ botId, nodeId, reason = null, actor = {} }) {
+    /** `/bot info`: metadata, per-node readiness, configuration, recent operations. */
+    async infoBot(botId) {
       const bot = await store.getBot(normalizeBotId(botId));
-      const preview = await previewRestart({
+      if (!bot) return failure('invalid_bot', 'That bot is not registered.');
+      const recentOperations = await store.listOperations({ botId: bot.botId, limit: 5 });
+      return {
+        ok: true,
+        bot: publicBotView(bot),
+        recentOperations,
+        readiness: bot.nodes.map((node) => nodeReadiness(node, bot)),
+      };
+    },
+
+    /** `/bot stats`: live performance where the adapter can report it, else N/A. */
+    async statsBot(botId) {
+      const bot = await store.getBot(normalizeBotId(botId));
+      if (!bot) return failure('invalid_bot', 'That bot is not registered.');
+      const inspection = await inspectBot({
+        store,
+        adapters,
+        bot,
+        now,
+        healthTimeoutMs: config.healthTimeoutMs,
+        fetchImpl,
+      });
+
+      const nodes = [];
+      for (const node of inspection.nodes) {
+        const record = (bot.nodes || []).find((entry) => entry.nodeId === node.nodeId);
+        const adapter = node.adapter ? adapters.get(node.adapter) : null;
+        let container = null;
+        if (node.state === 'online' && adapter?.supportsStats && typeof adapter.getStats === 'function' && record) {
+          try {
+            const result = await adapter.getStats(record, { timeoutMs: config.healthTimeoutMs });
+            if (result.ok && result.stats) container = dockerStatsToMetrics(result.stats);
+          } catch {
+            container = null;
+          }
+        }
+        nodes.push({
+          nodeId: node.nodeId,
+          state: node.state,
+          layer: node.layer,
+          checkedAt: node.saved?.checkedAt || node.status.checkedAt,
+          uptimeMs: computeUptime({ onlineSince: node.saved?.onlineSince || null, now: now() }),
+          isOnline: node.state === 'online',
+          metrics: node.metrics || {},
+          container,
+          latencyMs: node.probe?.elapsedMs ?? null,
+        });
+      }
+      const recentOperations = await store.listOperations({ botId: bot.botId, limit: 5 });
+      return { ok: true, bot: publicBotView(bot), nodes, recentOperations };
+    },
+
+    /** `/bot ping`: controller connectivity and latency per node. */
+    async pingBot(botId) {
+      const bot = await store.getBot(normalizeBotId(botId));
+      if (!bot) return failure('invalid_bot', 'That bot is not registered.');
+      const inspection = await inspectBot({
+        store,
+        adapters,
+        bot,
+        now,
+        healthTimeoutMs: config.healthTimeoutMs,
+        fetchImpl,
+      });
+      return {
+        ok: true,
+        bot: publicBotView(bot),
+        nodes: inspection.nodes.map((node) => ({
+          nodeId: node.nodeId,
+          state: node.state,
+          layer: node.layer,
+          latencyMs: node.probe?.elapsedMs ?? null,
+          controllerConnected: ['online', 'degraded'].includes(node.state),
+          gatewayConnected: node.metrics?.gatewayConnected ?? null,
+          shards: node.metrics?.shards ?? null,
+          guilds: node.metrics?.guilds ?? null,
+          checkedAt: node.saved?.checkedAt || node.status.checkedAt,
+        })),
+      };
+    },
+
+    /** `/bot logs`: the tail of each node's runtime logs where an adapter exposes them. */
+    async getBotLogs(botId, { limit = 10 } = {}) {
+      const bot = await store.getBot(normalizeBotId(botId));
+      if (!bot) return failure('invalid_bot', 'That bot is not registered.');
+      const perNode = [];
+      for (const node of bot.nodes || []) {
+        const adapter = adapters.get(node.adapter || bot.managementAdapter);
+        if (!adapter?.supportsLogs || typeof adapter.getLogs !== 'function') {
+          perNode.push({ nodeId: node.nodeId, ok: false, reason: 'logs_unsupported', lines: [] });
+          continue;
+        }
+        try {
+          const result = await adapter.getLogs(node, { limit: Number(limit) || 10, timeoutMs: config.healthTimeoutMs });
+          if (!result.ok) {
+            perNode.push({ nodeId: node.nodeId, ok: false, reason: result.reason || 'log_read_failed', lines: [] });
+          } else {
+            perNode.push({ nodeId: node.nodeId, ok: true, lines: (result.lines || []).slice(-Math.max(1, Number(limit) || 10)) });
+          }
+        } catch {
+          perNode.push({ nodeId: node.nodeId, ok: false, reason: 'log_read_failed', lines: [] });
+        }
+      }
+      return { ok: true, bot: publicBotView(bot), nodes: perNode };
+    },
+
+    /**
+     * Validates an operation and stores a one-time confirmation.
+     *
+     * Nothing is started/restarted/reset here. The button the interaction
+     * handler renders carries only the confirmation id; the bot, node, actor and
+     * guild are read back from the database when the button is pressed, so a
+     * button cannot be edited into a different target.
+     */
+    async beginOperation({ action = 'restart', botId, nodeId, reason = null, actor = {} }) {
+      const bot = await store.getBot(normalizeBotId(botId));
+      const preview = await previewOperation({
         store,
         config,
         bot,
         nodeId: String(nodeId || '').toLowerCase(),
         actor,
         now,
+        action,
       });
       if (!preview.ok) {
         await audit(actor, {
-          action: 'restart',
+          action,
           botId: bot?.botId || normalizeBotId(botId),
-          nodeId: nodeId === 'all' ? null : String(nodeId || '').toLowerCase() || null,
+          nodeId: String(nodeId || '').toLowerCase() || null,
           outcome: 'denied',
           code: preview.code,
-          detail: { reason: preview.reason || null, nodeId: preview.nodeId || null },
+          detail: { reason: preview.reason || null },
         });
         return preview;
       }
@@ -286,24 +397,34 @@ export function createManagerService({
         jti: newId(),
         actorId: actor.userId,
         guildId: actor.guildId,
-        action: 'restart',
+        action,
         botId: bot.botId,
         nodeId: String(nodeId).toLowerCase(),
         reason: reason ? String(reason).slice(0, 500) : null,
         expiresAt: new Date(now() + Number(config.confirmationTtlMs || 120000)).toISOString(),
       });
 
-      return { ok: true, confirmation: record, preview, bot: publicBotView(bot) };
+      return { ok: true, confirmation: record, preview, bot: publicBotView(bot), action };
+    },
+
+    /** `/bot restart` confirmation flow begins here. */
+    async beginRestart(options) {
+      return service.beginOperation({ ...options, action: 'restart' });
+    },
+
+    /** `/bot reset` confirmation flow begins here. */
+    async beginReset(options) {
+      return service.beginOperation({ ...options, action: 'reset' });
     },
 
     /**
-     * Consumes the confirmation and performs the restart.
+     * Consumes the confirmation and performs the operation.
      *
      * Authorization, duplicate-operation prevention and the cooldown are all
      * checked again inside the controller: the confirmation proves intent, not
      * permission, and a grant may have been revoked while the prompt was open.
      */
-    async confirmRestart({ jti, actor = {} }) {
+    async confirmOperation({ jti, actor = {} }) {
       const consumed = await store.consumeConfirmation(jti, {
         actorId: actor.userId,
         guildId: actor.guildId,
@@ -314,7 +435,8 @@ export function createManagerService({
       }
 
       const record = consumed.record;
-      if (record.action !== 'restart') {
+      const action = record.action;
+      if (!['restart', 'reset'].includes(action)) {
         return failure('confirmation_wrong_action', 'That confirmation is for a different action.');
       }
 
@@ -337,21 +459,49 @@ export function createManagerService({
       };
 
       if (record.nodeId === 'all') return restartAllNodes(common);
-      return restartNode({ ...common, nodeId: record.nodeId });
+      return action === 'reset' ? resetNode({ ...common, nodeId: record.nodeId }) : restartNode({ ...common, nodeId: record.nodeId });
+    },
+
+    /** Compatibility alias for callers that only deal with restarts. */
+    async confirmRestart(options) {
+      return service.confirmOperation(options);
+    },
+
+    async confirmReset(options) {
+      return service.confirmOperation(options);
+    },
+
+    /** `/bot start` runs immediately — it is not destructive. */
+    async startNodeOperation({ botId, nodeId, actor = {}, reason = null }) {
+      return startNode({
+        store,
+        adapters,
+        config,
+        bot: await store.getBot(normalizeBotId(botId)),
+        nodeId: String(nodeId || '').toLowerCase(),
+        actor,
+        reason,
+        now,
+        sleep,
+        healthTimeoutMs: config.healthTimeoutMs,
+        recoveryTimeoutMs: config.recoveryTimeoutMs,
+        recoveryPollMs: config.recoveryPollMs,
+        fetchImpl,
+      });
     },
 
     /**
      * Creates a one-time confirmation for removing a bot.
      *
      * Unregistering is owner-only and destructive, so it gets the same button
-     * treatment as a restart rather than acting on the first slash command.
+     * treatment as an operation rather than acting on the first slash command.
      */
     async beginUnregister({ botId, actor = {} }) {
       const bot = await store.getBot(normalizeBotId(botId));
       const auth = actor?.system
         ? { allowed: true }
         : authorizeCommand({
-            command: 'unregister-bot',
+            command: 'unregister',
             guildId: actor?.guildId,
             userId: actor?.userId,
             roleIds: actor?.roleIds || [],
@@ -359,20 +509,20 @@ export function createManagerService({
             bot,
           });
       if (!auth.allowed) {
-        await audit(actor, { action: 'unregister-bot', botId: normalizeBotId(botId), outcome: 'denied', code: auth.reason });
+        await audit(actor, { action: 'unregister', botId: normalizeBotId(botId), outcome: 'denied', code: auth.reason });
         return failure('not_authorized', auth.message, { reason: auth.reason, denied: true });
       }
       if (!bot) return failure('invalid_bot', 'That bot is not registered.');
       const active = await store.findActiveOperationsForBot(bot.botId);
       if (active.length) {
-        return failure('operation_in_progress', `${bot.botId} has a restart in progress; wait for it to finish before removing it.`);
+        return failure('operation_in_progress', `${bot.botId} has an operation in progress; wait for it to finish before removing it.`);
       }
 
       const record = await store.createConfirmation({
         jti: newId(),
         actorId: actor.userId,
         guildId: actor.guildId,
-        action: 'unregister-bot',
+        action: 'unregister',
         botId: bot.botId,
         nodeId: null,
         reason: null,
@@ -390,7 +540,7 @@ export function createManagerService({
       if (!consumed.ok) {
         return failure(`confirmation_${consumed.reason}`, 'That confirmation is no longer valid. Run the command again.');
       }
-      if (consumed.record.action !== 'unregister-bot') {
+      if (consumed.record.action !== 'unregister') {
         return failure('confirmation_wrong_action', 'That confirmation is for a different action.');
       }
       return service.unregisterBot(consumed.record.botId, actor);

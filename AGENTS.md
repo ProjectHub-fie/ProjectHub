@@ -769,3 +769,45 @@ through the supported endpoint. Anything beyond the id (username, display name,
 avatar, creation date) is filled from Roblox's public API; a Roblox rank or group
 claim is **not** invented, and the integration does no group administration or
 role sync.
+
+## The support-server manager (`manager/`) is a separate process
+- Independent Discord process (`manager/index.js`) with its own token
+  (`MANAGER_BOT_TOKEN`), own Postgres (`MANAGER_DATABASE_URL`), own encryption
+  key. It imports no managed bot and no application database; it never touches
+  `bot/` or the website tree except the pure `api/_lib/db-url.js` normaliser.
+- Exposes exactly one slash command, `/bot` (`manager/lib/commands.js`), with
+  subcommands `list`, `info`, `status`, `stats`, `ping`, `nodes`, `logs`,
+  `audit`, `start`, `restart`, `reset`, `register`, `unregister`. It is
+  registered only in `SUPPORT_GUILD_ID` (`Routes.applicationGuildCommands`)
+  and global commands are cleared on startup. `dm_permission: false` +
+  `contexts: [0]`, and every interaction (commands, buttons, autocomplete) is
+  re-checked against the support guild and the actor's grants in
+  `manager/lib/authz.js`. Grants: owner (everything), staff users/roles
+  (operate+read globally), read-only users/roles (read every bot, never
+  operate), plus per-bot `authorized_users`/`authorized_roles` in the registry.
+- The registry (`manager_bots`, `manager_nodes` rows) carries `bot_id`,
+  `discord_application_id`, `hosting_provider`, `management_adapter`, and per
+  node a `config` (healthUrl, managementUrl, expectedApplicationId,
+  expectedBotId, containerId, dockerHost) and encrypted `credentials` (sealed
+  with AES-256-GCM under `MANAGER_ENCRYPTION_KEY`). Credentials and URLs are
+  never Discord command options and never rendered; `publicBotView` strips
+  them. Bot metadata is set by `/bot register`; node URLs/credentials are
+  applied from a trusted machine with `node manager/scripts/register-bot.mjs
+  --file manager/registry.example.json`.
+- Restart/start/reset algorithm lives in `manager/lib/controller.js`
+  (`runNodeOperation`): validate → authorize → duplicate/cooldown → probe →
+  graceful (HMAC-signed, reachable node only) or external restart/start through
+  the hosting adapter → poll recovery → verify expected application id →
+  audit. It never HTTP-requests a stopped node. Operations, node status,
+  confirmations and the audit log are persisted in the manager's own DB.
+- Adapters (`manager/lib/adapters/`, registry in `adapters/index.js`):
+  `http-graceful` (graceful only), `docker-engine` (verified external
+  restart/start/stop via the Engine API plus stats/logs — the only external
+  restart provider), `wispbyte` (monitoring only; WispByte exposes no supported
+  restart API), `manual`. `capabilityUnavailable` failures and the capability
+  report say exactly which provider can and cannot start a stopped node.
+- Tests: `tests/manager-*.test.mjs`, no gateway/database needed (memory store +
+  fake clock). Run with `node --test --test-force-exit tests/manager-*.test.mjs`;
+  the Postgres store test needs a scratch `MANAGER_DATABASE_URL`. `npm run
+  test:unit` already includes all manager files; the full `npm test` needs a
+  real `DATABASE_URL` for auth flows.

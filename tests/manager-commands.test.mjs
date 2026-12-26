@@ -18,12 +18,35 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
 const source = (relative) => readFileSync(resolve(root, relative), 'utf8');
 
-const { commandDefinitions, COMMAND_NAMES, buildConfirmComponents, parseButtonId, parseNodeList, COMPONENT_KIND } = await import(
-  '../manager/lib/commands.js'
-);
-const { buildStatusEmbed, buildStatusAllEmbed, buildRestartPreviewEmbed, buildRestartResultEmbed, buildAuditEmbed, buildNotice } = await import(
-  '../manager/lib/embeds.js'
-);
+const {
+  commandDefinitions,
+  COMMAND_NAME,
+  COMMAND_NAMES,
+  SUBCOMMANDS,
+  READ_SUBCOMMANDS,
+  OPERATE_SUBCOMMANDS,
+  OWNER_SUBCOMMANDS,
+  buildConfirmComponents,
+  parseButtonId,
+  parseNodeList,
+  subcommandOf,
+  COMPONENT_KIND,
+} = await import('../manager/lib/commands.js');
+const {
+  buildStatusEmbed,
+  buildStatusAllEmbed,
+  buildRestartPreviewEmbed,
+  buildRestartResultEmbed,
+  buildOperationResultEmbed,
+  buildOperationPreviewEmbed,
+  buildBotInfoEmbed,
+  buildStatsEmbed,
+  buildPingEmbed,
+  buildNodesEmbed,
+  buildLogsEmbed,
+  buildAuditEmbed,
+  buildNotice,
+} = await import('../manager/lib/embeds.js');
 
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -44,19 +67,44 @@ function assertCleanEmbed(embed, label) {
   }
 }
 
-test('the six required commands exist and are guild-only', () => {
+test('one `/bot` command carries every subcommand, all guild-only', () => {
   const definitions = commandDefinitions();
-  assert.deepEqual(definitions.map((entry) => entry.name).sort(), [...COMMAND_NAMES].sort());
-  for (const definition of definitions) {
-    assert.equal(definition.dm_permission, false, `${definition.name} must not work in DMs`);
-    assert.deepEqual(definition.contexts, [0], `${definition.name} must be a guild command`);
-    assert.equal(definition.default_member_permissions, null);
-    assert.ok(definition.description);
+  assert.deepEqual(definitions.map((entry) => entry.name), [...COMMAND_NAMES]);
+  assert.equal(COMMAND_NAME, 'bot', 'the moderator center uses /bot as its only command prefix');
+
+  const botCommand = definitions[0];
+  assert.equal(botCommand.dm_permission, false, 'must not work in DMs');
+  assert.deepEqual(botCommand.contexts, [0], 'must be a guild command');
+  assert.equal(botCommand.default_member_permissions, null);
+  assert.ok(botCommand.description);
+
+  const subcommandNames = botCommand.options.map((option) => option.name);
+  assert.deepEqual(subcommandNames, SUBCOMMANDS);
+  for (const option of botCommand.options) {
+    assert.equal(option.type, 1, `${option.name} must be a subcommand`);
+    assert.ok(option.description);
   }
 
-  const restart = definitions.find((entry) => entry.name === 'restart');
-  assert.deepEqual(restart.options.map((option) => option.name), ['bot', 'node', 'reason']);
-  assert.equal(restart.options[1].autocomplete, true);
+  // The operational commands carry exactly one bot and one node, both
+  // autocompleted, so one invocation can never touch every node.
+  for (const name of OPERATE_SUBCOMMANDS) {
+    const sub = botCommand.options.find((option) => option.name === name);
+    const optionNames = sub.options.map((option) => option.name);
+    assert.ok(optionNames.includes('bot-name'), `${name} must require bot-name`);
+    assert.ok(optionNames.includes('node-name'), `${name} must require node-name`);
+    assert.equal(sub.options.find((option) => option.name === 'bot-name').autocomplete, true);
+    assert.equal(sub.options.find((option) => option.name === 'node-name').autocomplete, true);
+    assert.equal(sub.options.find((option) => option.name === 'node-name').required, true);
+  }
+
+  for (const name of READ_SUBCOMMANDS) {
+    const sub = botCommand.options.find((option) => option.name === name);
+    if (name === 'list') continue;
+    assert.equal(sub.options.find((option) => option.name === 'bot-name').autocomplete, true, name);
+  }
+
+  assert.deepEqual(OWNER_SUBCOMMANDS, ['register', 'unregister']);
+  assert.ok(SUBCOMMANDS.includes('audit'));
 });
 
 test('registration is guild-scoped and clears any global command', () => {

@@ -17,6 +17,12 @@ const {
   verifyIdentity,
   computeUptime,
   formatDuration,
+  formatLatency,
+  formatBytes,
+  formatPercent,
+  readHealthMetrics,
+  dockerStatsToMetrics,
+  EMPTY_METRICS,
   summarizeStates,
   describeStates,
   NODE_STATE,
@@ -119,4 +125,60 @@ test('uptime, duration and state summaries are stable', () => {
     unknown: 0,
   });
   assert.equal(describeStates([{ state: 'online' }, { state: 'stopped' }]), '1 online · 1 stopped');
+});
+
+test('readHealthMetrics takes a curated subset and never the raw body', () => {
+  const body = {
+    ok: true,
+    applicationId: APP,
+    gatewayConnected: true,
+    guilds: 3,
+    shards: 1,
+    cpuPercent: 12.5,
+    memoryBytes: 1024,
+    internalSecret: 'do-not-leak',
+  };
+  const metrics = readHealthMetrics(body);
+  assert.equal(metrics.gatewayConnected, true);
+  assert.equal(metrics.guilds, 3);
+  assert.equal(metrics.shards, 1);
+  assert.equal(metrics.cpuPercent, 12.5);
+  assert.equal(metrics.memoryBytes, 1024);
+  assert.equal(metrics.internalSecret, undefined, 'unknown body fields must never be echoed');
+  assert.deepEqual(readHealthMetrics(null), EMPTY_METRICS);
+  assert.deepEqual(readHealthMetrics({ ok: true }), EMPTY_METRICS);
+});
+
+test('dockerStatsToMetrics computes CPU and memory, leaving unmeasurable fields null', () => {
+  const stats = {
+    cpu_stats: { cpu_usage: { total_usage: 200, percpu_usage: [200] }, system_cpu_usage: 1000 },
+    precpu_stats: { cpu_usage: { total_usage: 100, percpu_usage: [100] }, system_cpu_usage: 500 },
+    memory_stats: { usage: 1048576, limit: 104857600 },
+  };
+  const metrics = dockerStatsToMetrics(stats);
+  assert.equal(metrics.cpuPercent, 20); // (200-100)/(1000-500)*100
+  assert.equal(metrics.memoryBytes, 1048576);
+  assert.equal(metrics.memoryLimit, 104857600);
+  // A first sample has no baseline, so CPU is null — never a fabricated 0.
+  const firstSample = dockerStatsToMetrics({ cpu_stats: stats.cpu_stats, memory_stats: stats.memory_stats });
+  assert.equal(firstSample.cpuPercent, null);
+  assert.equal(firstSample.memoryBytes, 1048576);
+  assert.deepEqual(dockerStatsToMetrics({}), EMPTY_STATS_METRICS);
+});
+
+test('formatting helpers never emit NaN or undefined', () => {
+  assert.equal(formatLatency(null), 'N/A');
+  assert.equal(formatLatency(undefined), 'N/A');
+  assert.match(formatLatency(5), /ms/);
+  assert.equal(formatBytes(null), 'N/A');
+  assert.match(formatBytes(1048576), /MB/);
+  assert.equal(formatPercent(null), 'N/A');
+  assert.match(formatPercent(12.5), /%/);
+});
+
+const EMPTY_STATS_METRICS = Object.freeze({
+  cpuPercent: null,
+  memoryBytes: null,
+  memoryLimit: null,
+  memoryPercent: null,
 });

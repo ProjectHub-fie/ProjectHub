@@ -22,6 +22,7 @@ const OWNER = '333333333333333333';
 const STAFF = '444444444444444444';
 const MODERATOR = '555555555555555555';
 const STRANGER = '666666666666666666';
+const READONLY = '777777777777777777';
 const APP = '123456789012345678';
 
 function makeRuntime({ online = true } = {}) {
@@ -97,7 +98,7 @@ async function makeWorld({ allOnline = true, alertChannelId = null } = {}) {
   return { store, service, config, adapter, runtimes };
 }
 
-function makeInteraction({ commandName = null, options = {}, guildId = GUILD, userId = STAFF, roles = [], customId = null, autocomplete = null, client = null } = {}) {
+function makeInteraction({ commandName = null, subcommand = null, options = {}, guildId = GUILD, userId = STAFF, roles = [], customId = null, autocomplete = null, client = null } = {}) {
   const record = { replies: [], edits: [], defers: [], responds: [], updates: 0, replied: false, deferred: false };
   const interaction = {
     guildId,
@@ -111,7 +112,8 @@ function makeInteraction({ commandName = null, options = {}, guildId = GUILD, us
     client,
     options: {
       get: (name) => options[name] ?? null,
-      getFocused: () => autocomplete,
+      getSubcommand: () => subcommand,
+      getFocused: (requireValue = false) => (requireValue ? autocomplete : autocomplete),
     },
     async reply(payload) {
       record.replied = true;
@@ -149,7 +151,7 @@ function confirmationJti(record) {
 
 test('a DM is refused before the command is read', async () => {
   const world = await makeWorld();
-  const { interaction, record } = makeInteraction({ commandName: 'status-all', guildId: null, userId: OWNER });
+  const { interaction, record } = makeInteraction({ commandName: 'bot', subcommand: 'status', guildId: null, userId: OWNER, options: { 'bot-name': 'primebot' } });
 
   await dispatch(interaction, { service: world.service, config: world.config });
 
@@ -159,9 +161,9 @@ test('a DM is refused before the command is read', async () => {
   assert.equal(record.edits.length, 0);
 });
 
-test('another server is refused, even for the owner', async () => {
+test('another server is refused, even for the owner, before anything is touched', async () => {
   const world = await makeWorld();
-  const { interaction, record } = makeInteraction({ commandName: 'restart', guildId: OTHER_GUILD, userId: OWNER, options: { bot: 'primebot', node: 'sn1' } });
+  const { interaction, record } = makeInteraction({ commandName: 'bot', subcommand: 'restart', guildId: OTHER_GUILD, userId: OWNER, options: { 'bot-name': 'primebot', 'node-name': 'sn1' } });
 
   await dispatch(interaction, { service: world.service, config: world.config });
 
@@ -173,9 +175,10 @@ test('another server is refused, even for the owner', async () => {
 test('an unlisted member cannot restart and the denial is audited', async () => {
   const world = await makeWorld();
   const { interaction, record } = makeInteraction({
-    commandName: 'restart',
+    commandName: 'bot',
+    subcommand: 'restart',
     userId: STRANGER,
-    options: { bot: 'primebot', node: 'sn1' },
+    options: { 'bot-name': 'primebot', 'node-name': 'sn1' },
   });
 
   await dispatch(interaction, { service: world.service, config: world.config });
@@ -189,14 +192,30 @@ test('an unlisted member cannot restart and the denial is audited', async () => 
   assert.equal(audit[0].actorId, STRANGER);
 });
 
+test('a read-only moderator can read every bot but cannot operate', async () => {
+  const world = await makeWorld();
+  const config = { ...world.config, readonlyUserIds: [READONLY] };
+
+  const read = makeInteraction({ commandName: 'bot', subcommand: 'status', userId: READONLY, options: { 'bot-name': 'primebot' } });
+  await dispatch(read.interaction, { service: world.service, config });
+  assert.equal(read.record.defers[0].flags, 64, 'a read-only moderator may read status');
+
+  const operate = makeInteraction({ commandName: 'bot', subcommand: 'restart', userId: READONLY, options: { 'bot-name': 'primebot', 'node-name': 'sn1' } });
+  await dispatch(operate.interaction, { service: world.service, config });
+  assert.match(JSON.stringify(operate.record.replies[0]), /not authorized/i);
+  assert.equal(operate.record.replies[0].components, undefined);
+  assert.equal(world.adapter.calls.length, 0, 'a read-only moderator must never operate');
+});
+
 test('registration and removal are refused to staff and allowed to the owner', async () => {
   const world = await makeWorld();
 
   const staffRegister = makeInteraction({
-    commandName: 'register-bot',
+    commandName: 'bot',
+    subcommand: 'register',
     userId: STAFF,
     options: {
-      bot_id: 'newbot',
+      'bot-name': 'newbot',
       bot_name: 'New Bot',
       discord_application_id: '987654321098765432',
       hosting_provider: 'docker',
@@ -210,10 +229,11 @@ test('registration and removal are refused to staff and allowed to the owner', a
   assert.equal(await world.service.getBot('newbot'), null);
 
   const ownerRegister = makeInteraction({
-    commandName: 'register-bot',
+    commandName: 'bot',
+    subcommand: 'register',
     userId: OWNER,
     options: {
-      bot_id: 'newbot',
+      'bot-name': 'newbot',
       bot_name: 'New Bot',
       discord_application_id: '987654321098765432',
       hosting_provider: 'docker',
@@ -235,9 +255,10 @@ test('registration and removal are refused to staff and allowed to the owner', a
 test('restart shows a confirmation, which only the requester can accept, once', async () => {
   const world = await makeWorld();
   const request = makeInteraction({
-    commandName: 'restart',
+    commandName: 'bot',
+    subcommand: 'restart',
     userId: STAFF,
-    options: { bot: 'primebot', node: 'sn1', reason: 'support request' },
+    options: { 'bot-name': 'primebot', 'node-name': 'sn1', reason: 'support request' },
   });
 
   await dispatch(request.interaction, { service: world.service, config: world.config });
@@ -263,6 +284,25 @@ test('restart shows a confirmation, which only the requester can accept, once', 
   assert.equal(world.adapter.calls.length, 1, 'a confirmation cannot be replayed');
 });
 
+test('a reset needs confirmation and resets through the hosting controller', async () => {
+  const world = await makeWorld();
+  const request = makeInteraction({
+    commandName: 'bot',
+    subcommand: 'reset',
+    userId: STAFF,
+    options: { 'bot-name': 'primebot', 'node-name': 'sn1' },
+  });
+  await dispatch(request.interaction, { service: world.service, config: world.config });
+  assert.ok(request.record.replies[0].components, 'reset must be confirmation-gated');
+  const jti = confirmationJti(request.record);
+  assert.equal(world.adapter.calls.length, 0);
+
+  const confirm = makeInteraction({ customId: `mgr:reset:confirm:${jti}`, userId: STAFF, commandName: null });
+  await dispatch(confirm.interaction, { service: world.service, config: world.config });
+  assert.equal(confirm.record.updates, 1);
+  assert.match(JSON.stringify(confirm.record.edits[0]), /Reset failed|Reset complete/);
+});
+
 test('a failed restart is mirrored to the configured alert channel', async () => {
   const world = await makeWorld({ allOnline: false, alertChannelId: '999999999999999999' });
   const sent = [];
@@ -282,7 +322,7 @@ test('a failed restart is mirrored to the configured alert channel', async () =>
     },
   };
 
-  const request = makeInteraction({ commandName: 'restart', userId: STAFF, options: { bot: 'primebot', node: 'sn1' }, client });
+  const request = makeInteraction({ commandName: 'bot', subcommand: 'restart', userId: STAFF, options: { 'bot-name': 'primebot', 'node-name': 'sn1' }, client });
   await dispatch(request.interaction, { service: world.service, config: world.config });
   const jti = confirmationJti(request.record);
 
@@ -297,7 +337,7 @@ test('a failed restart is mirrored to the configured alert channel', async () =>
 
 test('a cancelled confirmation restarts nothing', async () => {
   const world = await makeWorld();
-  const request = makeInteraction({ commandName: 'restart', userId: STAFF, options: { bot: 'primebot', node: 'sn1' } });
+  const request = makeInteraction({ commandName: 'bot', subcommand: 'restart', userId: STAFF, options: { 'bot-name': 'primebot', 'node-name': 'sn1' } });
   await dispatch(request.interaction, { service: world.service, config: world.config });
   const jti = confirmationJti(request.record);
 
@@ -311,11 +351,11 @@ test('a cancelled confirmation restarts nothing', async () => {
 test('the owner removes a bot through a confirmation and staff cannot', async () => {
   const world = await makeWorld();
 
-  const staffAttempt = makeInteraction({ commandName: 'unregister-bot', userId: STAFF, options: { bot_id: 'primebot' } });
+  const staffAttempt = makeInteraction({ commandName: 'bot', subcommand: 'unregister', userId: STAFF, options: { 'bot-name': 'primebot' } });
   await dispatch(staffAttempt.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(staffAttempt.record.replies[0]), /Only the manager owner/i);
 
-  const ownerStart = makeInteraction({ commandName: 'unregister-bot', userId: OWNER, options: { bot_id: 'primebot' } });
+  const ownerStart = makeInteraction({ commandName: 'bot', subcommand: 'unregister', userId: OWNER, options: { 'bot-name': 'primebot' } });
   await dispatch(ownerStart.interaction, { service: world.service, config: world.config });
   assert.ok(ownerStart.record.replies[0].components);
   const jti = confirmationJti(ownerStart.record);
@@ -325,10 +365,10 @@ test('the owner removes a bot through a confirmation and staff cannot', async ()
   assert.equal(await world.service.getBot('primebot'), null);
 
   const audit = await world.store.listAudit({ botId: 'primebot' });
-  assert.ok(audit.some((entry) => entry.action === 'unregister-bot' && entry.outcome === 'succeeded'));
+  assert.ok(audit.some((entry) => entry.action === 'unregister' && entry.outcome === 'succeeded'));
 });
 
-test('audit is visible to support staff for their bots and nobody else', async () => {
+test('audit is visible to support staff and read-only moderators, not strangers', async () => {
   const world = await makeWorld();
   await world.store.recordAudit({
     action: 'restart',
@@ -340,11 +380,11 @@ test('audit is visible to support staff for their bots and nobody else', async (
     actorTag: 'staff#0001',
   });
 
-  const moderator = makeInteraction({ commandName: 'audit', userId: MODERATOR, options: { bot: 'primebot' } });
+  const moderator = makeInteraction({ commandName: 'bot', subcommand: 'audit', userId: MODERATOR, options: { 'bot-name': 'primebot' } });
   await dispatch(moderator.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(moderator.record.replies[0]), /restarted/);
 
-  const stranger = makeInteraction({ commandName: 'audit', userId: STRANGER, options: { bot: 'primebot' } });
+  const stranger = makeInteraction({ commandName: 'bot', subcommand: 'audit', userId: STRANGER, options: { 'bot-name': 'primebot' } });
   await dispatch(stranger.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(stranger.record.replies[0]), /not authorized/i);
   assert.doesNotMatch(JSON.stringify(stranger.record.replies[0]), /staff#0001/);
@@ -353,7 +393,7 @@ test('audit is visible to support staff for their bots and nobody else', async (
 test('status is ephemeral, authorized, and leaks neither URL nor credential', async () => {
   const world = await makeWorld();
 
-  const staff = makeInteraction({ commandName: 'status', userId: STAFF, options: { bot: 'primebot' } });
+  const staff = makeInteraction({ commandName: 'bot', subcommand: 'status', userId: STAFF, options: { 'bot-name': 'primebot' } });
   await dispatch(staff.interaction, { service: world.service, config: world.config });
   assert.equal(staff.record.defers[0].flags, 64);
   const payload = JSON.stringify(staff.record.edits[0]);
@@ -361,36 +401,45 @@ test('status is ephemeral, authorized, and leaks neither URL nor credential', as
   assert.doesNotMatch(payload, /undefined/);
   assert.equal(staff.record.edits[0].flags, undefined, 'an ephemeral deferral makes the edit ephemeral');
 
-  const stranger = makeInteraction({ commandName: 'status', userId: STRANGER, options: { bot: 'primebot' } });
+  const stranger = makeInteraction({ commandName: 'bot', subcommand: 'status', userId: STRANGER, options: { 'bot-name': 'primebot' } });
   await dispatch(stranger.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(stranger.record.replies[0]), /not authorized/i);
 });
 
-test('status-all lists only what the actor may see', async () => {
+test('/bot list shows only what the actor may see', async () => {
   const world = await makeWorld();
-  const staff = makeInteraction({ commandName: 'status-all', userId: STAFF });
+  const staff = makeInteraction({ commandName: 'bot', subcommand: 'list', userId: STAFF });
   await dispatch(staff.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(staff.record.edits[0]), /PrimeBot/);
 
-  const stranger = makeInteraction({ commandName: 'status-all', userId: STRANGER });
+  const stranger = makeInteraction({ commandName: 'bot', subcommand: 'list', userId: STRANGER });
   await dispatch(stranger.interaction, { service: world.service, config: world.config });
   assert.match(JSON.stringify(stranger.record.replies[0]), /not authorized/i);
+});
+
+test('stats, ping, info, nodes and logs answer for an authorized member', async () => {
+  const world = await makeWorld();
+  for (const subcommand of ['stats', 'ping', 'info', 'nodes', 'logs']) {
+    const request = makeInteraction({ commandName: 'bot', subcommand, userId: STAFF, options: { 'bot-name': 'primebot' } });
+    await dispatch(request.interaction, { service: world.service, config: world.config });
+    assert.ok(request.record.edits[0] || request.record.replies[0], `${subcommand} must answer`);
+  }
 });
 
 test('autocomplete is guild-scoped and permission-filtered', async () => {
   const world = await makeWorld();
 
   const nodeChoices = makeInteraction({
-    autocomplete: { name: 'node', value: '' },
+    autocomplete: { name: 'node-name', value: '' },
     userId: MODERATOR,
     commandName: null,
-    options: { bot: 'primebot' },
+    options: { 'bot-name': 'primebot' },
   });
   await dispatch(nodeChoices.interaction, { service: world.service, config: world.config });
-  assert.deepEqual(nodeChoices.record.responds[0].map((choice) => choice.value), ['all', 'sn1', 'sn2']);
+  assert.deepEqual(nodeChoices.record.responds[0].map((choice) => choice.value), ['sn1', 'sn2']);
 
   const stranger = makeInteraction({
-    autocomplete: { name: 'bot', value: '' },
+    autocomplete: { name: 'bot-name', value: '' },
     userId: STRANGER,
     commandName: null,
   });
@@ -398,7 +447,7 @@ test('autocomplete is guild-scoped and permission-filtered', async () => {
   assert.deepEqual(stranger.record.responds[0], []);
 
   const dm = makeInteraction({
-    autocomplete: { name: 'bot', value: '' },
+    autocomplete: { name: 'bot-name', value: '' },
     guildId: null,
     userId: OWNER,
     commandName: null,

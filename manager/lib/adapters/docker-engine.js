@@ -102,7 +102,7 @@ function nodeRequest({ parsed, credentials, path, method, timeoutMs }) {
     const request = library.request(options, (response) => {
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
-      response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      response.on('end', () => resolve({ status: response.statusCode, raw: Buffer.concat(chunks) }));
     });
 
     request.on('timeout', () => {
@@ -113,6 +113,37 @@ function nodeRequest({ parsed, credentials, path, method, timeoutMs }) {
     request.on('error', reject);
     request.end();
   });
+}
+
+/**
+ * Docker stream-multiplexed log frames.
+ *
+ * A non-TTY container emits each log line as an 8-byte header (stream type byte,
+ * 3 reserved bytes, 4-byte big-endian length) followed by the payload. A TTY
+ * container emits raw text. `parseDockerLogFrames` decodes both; anything it
+ * cannot decode is split on newlines so the caller still gets the tail.
+ */
+export function parseDockerLogFrames(buffer) {
+  if (!buffer || !buffer.length) return [];
+  const framed = buffer.length >= 8 && [0, 1, 2].includes(buffer[0]) && buffer.readUInt32BE(4) <= buffer.length - 8;
+  if (!framed) {
+    return buffer
+      .toString('utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter(Boolean);
+  }
+
+  const lines = [];
+  let offset = 0;
+  while (offset + 8 <= buffer.length) {
+    const size = buffer.readUInt32BE(offset + 4);
+    offset += 8;
+    if (offset + size > buffer.length) break;
+    lines.push(buffer.subarray(offset, offset + size).toString('utf8').trimEnd());
+    offset += size;
+  }
+  return lines.filter(Boolean);
 }
 
 export function createDockerEngineAdapter({ transport = nodeRequest } = {}) {
@@ -131,17 +162,30 @@ export function createDockerEngineAdapter({ transport = nodeRequest } = {}) {
         timeoutMs,
       });
       let body = null;
-      if (response?.body) {
-        try {
-          body = JSON.parse(response.body);
-        } catch {
-          body = null;
+      if (response?.raw?.length) {
+        const text = response.raw.toString('utf8');
+        if (text.trimStart().startsWith('{')) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            body = null;
+          }
         }
       }
-      return { ok: true, status: response?.status ?? null, body };
+      return { ok: true, status: response?.status ?? null, body, raw: response?.raw || null };
     } catch (error) {
       return { ok: false, reason: 'container_api_unreachable', code: error?.code || 'REQUEST_FAILED' };
     }
+  }
+
+  async function containerAction(node, { suffix, method, timeoutMs, failureReason }) {
+    const result = await call(node, { suffix, method, timeoutMs });
+    if (!result.ok) return { ok: false, reason: result.reason, code: result.code || null };
+    if (result.status === 404) return { ok: false, reason: 'container_not_found', status: result.status };
+    if (typeof result.status !== 'number' || result.status >= 300) {
+      return { ok: false, reason: failureReason, status: result.status ?? null };
+    }
+    return { ok: true, status: result.status };
   }
 
   return {
@@ -149,6 +193,10 @@ export function createDockerEngineAdapter({ transport = nodeRequest } = {}) {
     label: 'Docker Engine API (external restart)',
     supportsGracefulRestart: false,
     supportsExternalRestart: true,
+    supportsExternalStart: true,
+    supportsReset: true,
+    supportsStats: true,
+    supportsLogs: true,
 
     describe() {
       return {
@@ -156,6 +204,10 @@ export function createDockerEngineAdapter({ transport = nodeRequest } = {}) {
         label: 'Docker Engine API (external restart)',
         graceful: false,
         external: true,
+        start: true,
+        reset: true,
+        stats: true,
+        logs: true,
         note: 'Requires a local Docker socket or a TLS-authenticated remote daemon. Verified against the documented Engine API.',
       };
     },
@@ -182,13 +234,47 @@ export function createDockerEngineAdapter({ transport = nodeRequest } = {}) {
 
     async restart(node, { mode = 'external', timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
       if (mode !== 'external') return { ok: false, reason: 'external_restart_only' };
-      const result = await call(node, { suffix: '/restart?t=10', method: 'POST', timeoutMs });
+      const result = await containerAction(node, { suffix: '/restart?t=10', method: 'POST', timeoutMs, failureReason: 'container_api_rejected' });
+      return result.ok ? { ...result, mode: 'external' } : result;
+    },
+
+    /** Starts a stopped container. `304 Already Started` is a success. */
+    async start(node, { timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
+      const result = await call(node, { suffix: '/start', method: 'POST', timeoutMs });
       if (!result.ok) return { ok: false, reason: result.reason, code: result.code || null };
-      if (result.status === 404) return { ok: false, reason: 'container_not_found', status: result.status };
-      if (typeof result.status !== 'number' || result.status >= 300) {
-        return { ok: false, reason: 'container_api_rejected', status: result.status ?? null };
-      }
-      return { ok: true, mode: 'external', status: result.status };
+      if (result.status === 304) return { ok: true, mode: 'start', reason: 'already_started', status: 304 };
+      if (result.status === 404) return { ok: false, reason: 'container_not_found', status: 404 };
+      const action = await containerAction(node, { suffix: '/start', method: 'POST', timeoutMs, failureReason: 'container_api_rejected' });
+      return action.ok ? { ...action, mode: 'start' } : action;
+    },
+
+    /** Stops a container gracefully. `304 Already Stopped` is a success. */
+    async stop(node, { timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
+      const result = await call(node, { suffix: '/stop?t=10', method: 'POST', timeoutMs });
+      if (!result.ok) return { ok: false, reason: result.reason, code: result.code || null };
+      if (result.status === 304) return { ok: true, mode: 'stop', reason: 'already_stopped', status: 304 };
+      if (result.status === 404) return { ok: false, reason: 'container_not_found', status: 404 };
+      const action = await containerAction(node, { suffix: '/stop?t=10', method: 'POST', timeoutMs, failureReason: 'container_api_rejected' });
+      return action.ok ? { ...action, mode: 'stop' } : action;
+    },
+
+    /** Live-ish container stats. A stopped container returns an empty set. */
+    async getStats(node, { timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
+      const result = await call(node, { suffix: '/stats?stream=false', method: 'GET', timeoutMs });
+      if (!result.ok) return { ok: false, reason: result.reason, code: result.code || null };
+      if (result.status === 404) return { ok: false, reason: 'container_not_found', status: 404 };
+      if (typeof result.status === 'number' && result.status >= 400) return { ok: false, reason: 'container_api_rejected', status: result.status };
+      return { ok: true, stats: result.body };
+    },
+
+    /** The tail of the container's stderr/stdout, newest last. */
+    async getLogs(node, { limit = 40, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
+      const tail = Math.max(1, Math.min(200, Number(limit) || 40));
+      const result = await call(node, { suffix: `/logs?stderr=1&stdout=1&timestamps=1&tail=${tail}`, method: 'GET', timeoutMs });
+      if (!result.ok) return { ok: false, reason: result.reason, code: result.code || null };
+      if (result.status === 404) return { ok: false, reason: 'container_not_found', status: 404 };
+      if (typeof result.status === 'number' && result.status >= 400) return { ok: false, reason: 'container_api_rejected', status: result.status };
+      return { ok: true, lines: parseDockerLogFrames(result.raw || Buffer.alloc(0)) };
     },
   };
 }

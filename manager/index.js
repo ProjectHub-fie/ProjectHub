@@ -79,7 +79,7 @@ export function guardConsole(secrets = []) {
 /**
  * Registers the commands in the support guild and clears any global ones.
  *
- * Two separate calls on purpose: the guild PUT is what makes `/restart`
+ * Two separate calls on purpose: the guild PUT is what makes `/bot`
  * available, and the global PUT of an empty array is what removes a command
  * that a previous deploy might have published everywhere.
  */

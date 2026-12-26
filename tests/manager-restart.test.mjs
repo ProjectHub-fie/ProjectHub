@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 
 const { createMemoryStore, DuplicateOperationError } = await import('../manager/lib/store-memory.js');
 const { createSecretBox } = await import('../manager/lib/crypto.js');
-const { restartNode, restartAllNodes } = await import('../manager/lib/controller.js');
+const { restartNode, restartAllNodes, startNode, resetNode } = await import('../manager/lib/controller.js');
 const { createAdapterRegistry } = await import('../manager/lib/adapters/index.js');
 const { createManagerService } = await import('../manager/lib/service.js');
 
@@ -579,4 +579,136 @@ test('a restart on one bot leaves another bot and its nodes untouched', async ()
   assert.deepEqual(adapter.calls.map((call) => call.nodeId), ['sn1']);
   assert.deepEqual(await world.store.listOperations({ botId: 'otherbot' }), []);
   assert.equal((await world.store.getBot('otherbot')).nodes[0].nodeId, 'an1');
+});
+
+/** A docker-like adapter that can also start, stop and reset containers. */
+function makeContainerAdapter(runtimes, { onStart = null, onStop = null } = {}) {
+  const calls = [];
+  const adapter = {
+    id: 'docker-engine',
+    supportsGracefulRestart: false,
+    supportsExternalRestart: true,
+    supportsExternalStart: true,
+    supportsReset: true,
+    calls,
+    describe: () => ({ id: 'docker-engine' }),
+    async getStatus(node) {
+      return runtimes[node.nodeId]?.container || { state: 'unknown', detail: 'no_container_api' };
+    },
+    async getHealth(node) {
+      return runtimes[node.nodeId]?.probe() || { configured: false };
+    },
+    async restart(node) {
+      calls.push({ op: 'restart', node: node.nodeId });
+      runtimes[node.nodeId].online = true;
+      runtimes[node.nodeId].container = { State: { Running: true, Status: 'running' } };
+      return { ok: true, mode: 'external' };
+    },
+    async start(node) {
+      calls.push({ op: 'start', node: node.nodeId });
+      if (onStart) return onStart(node, adapter);
+      runtimes[node.nodeId].online = true;
+      runtimes[node.nodeId].container = { State: { Running: true, Status: 'running' } };
+      return { ok: true, mode: 'start' };
+    },
+    async stop(node) {
+      calls.push({ op: 'stop', node: node.nodeId });
+      if (onStop) return onStop(node, adapter);
+      runtimes[node.nodeId].online = false;
+      runtimes[node.nodeId].container = { State: { Running: false, Status: 'exited' } };
+      return { ok: true, mode: 'stop' };
+    },
+  };
+  return adapter;
+}
+
+test('an offline node is started through an adapter with external start, never over HTTP', async () => {
+  const world = await seed({ adapter: 'docker-engine',
+    runtimes: { sn1: makeRuntime({ online: false, container: { State: { Running: false, Status: 'exited' } } }) },
+  });
+  const adapter = makeContainerAdapter(world.runtimes);
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await startNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'started');
+  assert.equal(result.mechanism, 'start');
+  assert.deepEqual(adapter.calls.map((call) => call.op), ['start']);
+
+  const [operation] = await world.store.listOperations({ botId: 'primebot' });
+  assert.equal(operation.action, 'start');
+  assert.equal(operation.state, 'succeeded');
+  assert.equal(operation.code, 'started');
+});
+
+test('starting an already-online node is a no-op and starts no second instance', async () => {
+  const world = await seed({ adapter: 'docker-engine',  });
+  const adapter = makeContainerAdapter(world.runtimes);
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await startNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'already_running');
+  assert.equal(result.mechanism, null);
+  assert.deepEqual(adapter.calls, [], 'no second instance is ever started');
+});
+
+test('an adapter without external start refuses to start an offline node', async () => {
+  const world = await seed({
+    runtimes: { sn1: makeRuntime({ online: false, container: { State: { Running: false, Status: 'exited' } } }) },
+  });
+  const adapter = makeAdapter(world.runtimes, { graceful: true, external: false });
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await startNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'start_unsupported');
+  assert.equal(result.capabilityUnavailable, true);
+  assert.deepEqual(adapter.calls, []);
+});
+
+test('reset stops and restarts through the hosting controller when supported', async () => {
+  const world = await seed({ adapter: 'docker-engine',  });
+  const adapter = makeContainerAdapter(world.runtimes);
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await resetNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'reset');
+  assert.equal(result.mechanism, 'reset');
+  assert.deepEqual(adapter.calls.map((call) => call.op), ['stop', 'start']);
+
+  const [operation] = await world.store.listOperations({ botId: 'primebot' });
+  assert.equal(operation.action, 'reset');
+  assert.equal(operation.state, 'succeeded');
+  assert.equal(operation.code, 'reset');
+});
+
+test('an adapter without reset support refuses a reset without touching the node', async () => {
+  const world = await seed();
+  const adapter = makeAdapter(world.runtimes, { graceful: true, external: true });
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await resetNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'reset_unsupported');
+  assert.equal(result.capabilityUnavailable, true);
+  assert.deepEqual(adapter.calls, []);
+});
+
+test('a reset that fails to stop the container aborts with stop_failed', async () => {
+  const world = await seed({ adapter: 'docker-engine',  });
+  const adapter = makeContainerAdapter(world.runtimes, { onStop: () => ({ ok: false, reason: 'container_api_rejected' }) });
+  const adapters = createAdapterRegistry({ adapters: [adapter] });
+
+  const result = await resetNode(params(world, adapters, { bot: await loadBot(world), nodeId: 'sn1' }));
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'stop_failed');
+  assert.deepEqual(adapter.calls.map((call) => call.op), ['stop'], 'a failed stop never restarts the node');
 });

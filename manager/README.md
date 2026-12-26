@@ -42,18 +42,20 @@ implemented. Nothing here guesses a panel endpoint.
 | Adapter | Graceful restart (node online) | External restart (node stopped) | Mechanism |
 | --- | --- | --- | --- |
 | `http-graceful` | Yes | No | HMAC-signed `POST` to a management endpoint the node exposes. The endpoint is operator-supplied; this repository does not install one inside a managed bot. |
-| `docker-engine` | No | **Yes** | Docker Engine API `POST /containers/{id}/restart` over a Unix socket or TLS-authenticated remote daemon. Verified against the documented Engine API. |
+| `docker-engine` | No | **Yes** | Docker Engine API over a Unix socket or TLS-authenticated remote daemon — verified against the documented Engine API. Also implements external `start`, `stop` (used by `reset`), live `stats` and container `logs`. |
 | `wispbyte` | No | **No** | WispByte publishes no supported authenticated restart API this project can rely on. The adapter is monitoring-only. |
 | `manual` | No | No | Monitoring only; a human restarts the node in the hosting panel. |
 
 **External restart report:** Docker Engine is the only adapter shipped here that
-can start a completely stopped node. A WispByte-hosted bot can be monitored, and
-can be restarted when its process is online if it exposes a signed management
-endpoint, but a stopped WispByte node must be restarted from the WispByte panel.
-The command says that explicitly (`external_restart_unavailable`) rather than
-reporting a success that did not happen. Adding another provider means writing
-one object with `getStatus`, `getHealth`, `restart`, `supportsGracefulRestart`
-and `supportsExternalRestart` and passing it to
+can start a completely stopped node (`POST /containers/{id}/start` /
+`/restart`). A WispByte-hosted bot can be monitored, and can be restarted when
+its process is online if it exposes a signed management endpoint, but a stopped
+WispByte node must be restarted from the WispByte panel. The command says that
+explicitly (`external_restart_unavailable`) rather than reporting a success that
+did not happen. Adding another provider means writing one object with
+`getStatus`, `getHealth`, `restart`, `supportsGracefulRestart` and
+`supportsExternalRestart` (plus, optionally, `start`, `stop`, `getStats`,
+`getLogs` and their capability flags) and passing it to
 `createAdapterRegistry({ adapters: [...] })`.
 
 A node whose health endpoint has not been configured yet is not reported as
@@ -63,13 +65,17 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 
 - **Support guild only.** `SUPPORT_GUILD_ID` is required and has no default. DMs
   and every other server are refused, including for the owner.
-- **Owner-only registry changes.** `MANAGER_OWNER_IDS` controls
-  `/register-bot`, `/unregister-bot` and registry configuration. Staff cannot
-  register, remove or reconfigure a bot even if they can restart it.
-- **Per-bot restart grants.** `MANAGER_STAFF_USER_IDS` and
-  `MANAGER_STAFF_ROLE_IDS` are global grants. A bot's own `authorized_users` and
-  `authorized_roles` apply to that bot only. `/status-all` is a global-staff
-  command; `/audit` scoped to a bot is readable by that bot's grant.
+- **Never published globally.** One application command, `/bot`, is registered
+  as a guild command in the support guild only, and on startup any stale global
+  commands are explicitly cleared.
+- **Owner-only registry changes.** `MANAGER_OWNER_IDS` controls `/bot register`
+  and `/bot unregister`. Staff cannot register, remove or reconfigure a bot even
+  if they can restart it.
+- **Per-bot grants.** `MANAGER_STAFF_USER_IDS` / `MANAGER_STAFF_ROLE_IDS` are
+  global grants. A bot's own `authorized_users` / `authorized_roles` apply to
+  that bot only. `MANAGER_READONLY_USER_IDS` / `MANAGER_READONLY_ROLE_IDS` get
+  read access to every bot (`list`, `info`, `status`, `stats`, `ping`, `nodes`,
+  `logs`, `audit`) but can never operate.
 - **Credentials are encrypted at rest** with AES-256-GCM under
   `MANAGER_ENCRYPTION_KEY`. They are never accepted as Discord command options
   and never rendered in an embed, log line or audit row. `publicBotView` strips
@@ -83,9 +89,10 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
   confirmation row is consumed atomically. Cooldowns are per bot and can be
   overridden per node. One active root operation per bot is enforced by a
   database unique index, not only by an in-process check.
-- **Audit log access.** `/audit` is a staff command; a per-bot grant reads that
-  bot's entries, a global grant or ownership reads all. Rows contain the actor,
-  guild, action, bot, node, outcome and a small non-secret detail object.
+- **Audit log access.** `/bot audit` is a staff command; a per-bot grant reads
+  that bot's entries, a global grant or ownership reads all, and a read-only
+  grant reads everything it is permitted to see. Rows contain the actor, guild,
+  action, bot, node, outcome and a small non-secret detail object.
 - **Ephemeral replies.** Every manager response is ephemeral, so even inside the
   support server it is visible only to the staff member who invoked it.
 
@@ -111,9 +118,9 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
    node index.js
    ```
 
-   On startup the manager clears global application commands, registers the six
-   commands in `SUPPORT_GUILD_ID`, and prints the adapter capability report,
-   including the WispByte refusal.
+   On startup the manager clears global application commands, registers one
+   guild command `/bot` (with its subcommands) in `SUPPORT_GUILD_ID`, and prints
+   the adapter capability report, including the WispByte refusal.
 
 ### Environment
 
@@ -124,14 +131,17 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 | `MANAGER_DATABASE_URL` | yes | The manager's own Postgres database |
 | `MANAGER_ENCRYPTION_KEY` | yes | 32-byte hex/base64 key (or a stable passphrase, hashed once) |
 | `MANAGER_OWNER_IDS` | yes | Comma-separated Discord user ids allowed to register/remove bots |
-| `MANAGER_STAFF_USER_IDS` | no | Comma-separated user ids granted restart/status/audit |
+| `MANAGER_STAFF_USER_IDS` | no | Comma-separated user ids granted operate + read on every bot |
 | `MANAGER_STAFF_ROLE_IDS` | no | Comma-separated role ids granted the same |
+| `MANAGER_READONLY_USER_IDS` | no | Comma-separated user ids with read-only access to every bot |
+| `MANAGER_READONLY_ROLE_IDS` | no | Comma-separated role ids granted read-only access |
 | `MANAGER_RESTART_COOLDOWN_SECONDS` | no | Default cooldown, `60` |
 | `MANAGER_HEALTH_TIMEOUT_MS` | no | Health probe timeout, `5000` |
 | `MANAGER_RECOVERY_TIMEOUT_MS` | no | How long to wait for recovery, `180000` |
 | `MANAGER_RECOVERY_POLL_MS` | no | Recovery poll interval, `5000` |
 | `MANAGER_CONFIRMATION_TTL_MS` | no | Confirmation lifetime, `120000` |
-| `MANAGER_ALERT_CHANNEL_ID` | no | Support channel that also receives restart failures (including recovery timeouts); `allowed_mentions` is pinned off |
+| `MANAGER_ALERT_CHANNEL_ID` | no | Support channel that also receives restart/reset failures (including recovery timeouts); `allowed_mentions` is pinned off |
+| `MANAGER_STATUS_CONCURRENCY` | no | How many nodes `/bot list` probes at once, `4` |
 
 Nothing secret belongs in a tracked file. Changing `MANAGER_ENCRYPTION_KEY`
 makes every stored node credential unreadable; rotate the credentials with it.
@@ -143,13 +153,14 @@ stores command payloads, so a credential typed as an option would be retained by
 Discord and visible in the client.
 
 ```text
-/register-bot bot_id:primebot bot_name:PrimeBot \
+/bot register bot-name:primebot bot_name:PrimeBot \
   discord_application_id:123456789012345678 \
   hosting_provider:docker management_adapter:docker-engine \
   nodes:sn1,sn2,sn3 authorized_roles:777777777777777777 cooldown_seconds:90
 ```
 
-Then apply node configuration from a trusted machine:
+Re-registering the same `bot-name` updates the metadata. Then apply node
+configuration from a trusted machine:
 
 ```bash
 MANAGER_DATABASE_URL='postgres://...' \
@@ -189,19 +200,39 @@ Credentials are sealed before the insert and are never printed.
 
 ## Commands
 
-All commands are ephemeral, guild-only and re-authorized on every interaction.
+One guild command, `/bot`, with everything else as a subcommand. Autocomplete
+for `bot-name` / `node-name` is a convenience, never a security boundary — the
+service re-validates every pair. All replies are ephemeral, guild-only and
+re-authorized on every interaction.
 
-| Command | Who | Behaviour |
+Read-only subcommands (`list`, `info`, `status`, `stats`, `ping`, `nodes`,
+`logs`, `audit`) are available to any grant that can see the bot, including
+read-only moderators. Operational subcommands (`start`, `restart`, `reset`)
+need an operate grant on that bot. Owner-only subcommands are
+`register` / `unregister`.
+
+| Subcommand | Who | Behaviour |
 | --- | --- | --- |
-| `/restart bot:<id> node:<node>` | authorized staff | Probes the node, asks for confirmation, restarts gracefully if reachable or through an external adapter if stopped, waits for recovery, verifies identity, reports and audits. |
-| `/restart bot:<id> node:all` | authorized staff | Restarts every node **one at a time**; the next node starts only after the previous one is verified online, so an active-active bot keeps its remaining shards. |
-| `/status bot:<id>` | authorized staff for that bot | State, failure layer, identity verification, uptime and last check for every node. |
-| `/status-all` | global staff/owner | The same summary for every bot the caller may see. |
-| `/register-bot …` | owner | Registers or updates bot metadata and node ids. |
-| `/unregister-bot bot:<id>` | owner | Confirmed removal. Audit history is kept. |
-| `/audit [bot] [limit]` | authorized staff | Recent restart/registry entries. |
+| `/bot list` | any grant | A row per registered bot with its state summary. |
+| `/bot info bot-name:<id>` | any grant | Bot details, nodes and readiness (missing health URL, container id, …). |
+| `/bot status bot-name:<id>` | any grant for that bot | State, failure layer, identity verification, uptime and last check for every node. |
+| `/bot stats bot-name:<id>` | any grant | Health-reported metrics plus live docker stats (CPU, memory) where the adapter exposes them; unreported fields are `N/A`. |
+| `/bot ping bot-name:<id>` | any grant | Controller connectivity and gateway latency per node. |
+| `/bot nodes bot-name:<id>` | any grant | Node-by-node state and last check. |
+| `/bot logs bot-name:<id> [limit]` | any grant | Container logs tail from adapters that implement `getLogs`; honest `logs_unsupported` otherwise. |
+| `/bot audit [bot-name] [limit]` | any grant | Recent operations and registry entries. |
+| `/bot start bot-name:<id> node-name:<node>` | operate grant | Starts one stopped node through a provider adapter that supports external start; a no-op (`already_running`) when it is already online. |
+| `/bot restart bot-name:<id> node-name:<node> [reason]` | operate grant | Probes the node, asks for confirmation, restarts gracefully if reachable or through an external adapter if stopped, waits for recovery, verifies identity, reports and audits. |
+| `/bot reset bot-name:<id> node-name:<node> [reason]` | operate grant | Controlled stop-then-start through the hosting controller (stop remains applied if the start fails). |
+| `/bot register …` | owner | Registers or updates bot metadata and node ids. |
+| `/bot unregister bot-name:<id>` | owner | Confirmed removal. Audit history is kept. |
 
-The restart algorithm is fixed:
+`restart` is strictly single-node, which is what keeps an active-active bot's
+remaining shards serving. To take every node down and back up in order, run
+`/bot start` or `/bot restart` per node; the controller waits for each node to
+recover before you proceed (concurrency is never assumed below the operator).
+
+The restart/reset algorithm is fixed:
 
 1. Validate `bot_id` and `node_id`.
 2. Re-check the moderator's authorization for that bot.
@@ -216,7 +247,8 @@ The restart algorithm is fixed:
 11. Write the outcome to the audit log.
 
 Failure codes are distinct because the operator's next action differs:
-`external_restart_unavailable`, `restart_failed`, `recovery_timeout`,
+`external_restart_unavailable`, `restart_failed`, `start_unsupported`,
+`start_failed`, `reset_unsupported`, `stop_failed`, `recovery_timeout`,
 `identity_mismatch`, `operation_in_progress`, `cooldown`, `not_authorized`,
 `invalid_bot`, `invalid_node`, `bot_disabled`.
 
@@ -252,10 +284,13 @@ node --test --test-force-exit tests/manager-*.test.mjs
 ```
 
 They cover multiple bots and nodes, online graceful restart, completely stopped
-nodes, the WispByte refusal, failed requests, recovery timeouts, identity
-mismatch, unauthorized moderators, duplicate requests, cooldowns, sequential
-restart-all, confirmation ownership/replay, guild and DM rejection, and a
-manager that keeps answering while every managed node is stopped.
+nodes started only through an adapter (`start`), the WispByte refusal, reset
+stop-then-start (and a failed stop aborting before any start), failed requests,
+recovery timeouts, identity mismatch, unauthorized moderators and read-only
+moderators, duplicate requests, cooldowns, confirmation ownership/replay, the
+docker adapter's start/stop/stats/logs against a live fake daemon, guild and DM
+rejection, and a manager that keeps answering while every managed node is
+stopped.
 
 The Postgres store test runs only when a scratch database is provided:
 

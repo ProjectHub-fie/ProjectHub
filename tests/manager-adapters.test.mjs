@@ -194,3 +194,100 @@ test('Docker host parsing refuses unauthenticated remote daemons', () => {
   assert.equal(parseDockerHost('').reason, 'missing_docker_host');
   assert.equal(parseDockerHost('unix://relative.sock').reason, 'invalid_docker_host');
 });
+
+test('the Docker adapter starts and stops a container and handles 304 idempotently', async () => {
+  const requests = [];
+  await withServer(
+    (request, response) => {
+      requests.push({ method: request.method, url: request.url });
+      response.writeHead(304);
+      response.end();
+    },
+    async (port) => {
+      const adapter = createDockerEngineAdapter();
+      const node = {
+        botId: 'primebot',
+        nodeId: 'sn1',
+        config: { dockerHost: `http://127.0.0.1:${port}`, containerId: 'abc123' },
+      };
+
+      const started = await adapter.start(node, { timeoutMs: 2000 });
+      assert.equal(started.ok, true);
+      assert.equal(started.reason, 'already_started');
+
+      const stopped = await adapter.stop(node, { timeoutMs: 2000 });
+      assert.equal(stopped.ok, true);
+      assert.equal(stopped.reason, 'already_stopped');
+
+      assert.deepEqual(requests, [
+        { method: 'POST', url: '/containers/abc123/start' },
+        { method: 'POST', url: '/containers/abc123/stop?t=10' },
+      ]);
+    },
+  );
+});
+
+test('the Docker adapter reports live stats and parses log frames', async () => {
+  const body = JSON.stringify({
+    cpu_stats: { cpu_usage: { total_usage: 200, percpu_usage: [200] }, system_cpu_usage: 1000 },
+    precpu_stats: { cpu_usage: { total_usage: 100, percpu_usage: [100] }, system_cpu_usage: 500 },
+    memory_stats: { usage: 1048576, limit: 104857600, stats: {} },
+  });
+  await withServer(
+    (request, response) => {
+      if (request.url.includes('/stats?stream=false')) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(body);
+        return;
+      }
+      if (request.url.includes('/logs')) {
+        // One streamed frame: stdout, 5 bytes "hello", plus an 8-byte header.
+        response.writeHead(200, { 'content-type': 'application/vnd.docker.raw-stream' });
+        response.end(Buffer.concat([Buffer.from([1, 0, 0, 0, 0, 0, 0, 5]), Buffer.from('hello')]));
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    },
+    async (port) => {
+      const adapter = createDockerEngineAdapter();
+      const node = {
+        botId: 'primebot',
+        nodeId: 'sn1',
+        config: { dockerHost: `http://127.0.0.1:${port}`, containerId: 'abc123' },
+      };
+
+      const stats = await adapter.getStats(node, { timeoutMs: 2000 });
+      assert.equal(stats.ok, true);
+      // The adapter returns the raw Docker API body; the service normalises it
+      // into cpu_percent/memory_bytes through `dockerStatsToMetrics`.
+      assert.equal(stats.stats.memory_stats.usage, 1048576);
+      assert.equal(stats.stats.cpu_stats.cpu_usage.total_usage, 200);
+
+      const logs = await adapter.getLogs(node, { timeoutMs: 2000, limit: 10 });
+      assert.equal(logs.ok, true);
+      assert.deepEqual(logs.lines, ['hello']);
+    },
+  );
+});
+
+test('a stopped container reports empty stats and no logs instead of fake numbers', async () => {
+  await withServer(
+    (request, response) => {
+      response.writeHead(404);
+      response.end();
+    },
+    async (port) => {
+      const adapter = createDockerEngineAdapter();
+      const node = {
+        botId: 'primebot',
+        nodeId: 'sn1',
+        config: { dockerHost: `http://127.0.0.1:${port}`, containerId: 'gone' },
+      };
+      const stats = await adapter.getStats(node, { timeoutMs: 2000 });
+      assert.equal(stats.ok, false);
+      const logs = await adapter.getLogs(node, { timeoutMs: 2000 });
+      assert.equal(logs.ok, false);
+    },
+  );
+});

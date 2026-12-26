@@ -6,7 +6,7 @@
  * reaches a field. Every value rendered here comes from `publicBotView` or a
  * controller result, never from a stored record.
  */
-import { NODE_STATE_LABELS, formatDuration } from './health.js';
+import { NODE_STATE_LABELS, formatDuration, formatLatency, formatPercent, formatBytes } from './health.js';
 
 export const COLORS = {
   online: 0x22c55e,
@@ -111,8 +111,32 @@ export function buildStatusAllEmbed({ entries = [] } = {}) {
   };
 }
 
-export function buildRestartPreviewEmbed({ bot, nodeId, nodes = [] } = {}) {
-  const target = nodeId === 'all' ? `all ${nodes.length} node(s) sequentially` : nodeId;
+const ACTION_VERB = {
+  restart: ['Restart', 'restarted'],
+  reset: ['Reset', 'reset'],
+  start: ['Start', 'started'],
+};
+
+function actionVerb(action, index) {
+  const pair = ACTION_VERB[action] || ACTION_VERB.restart;
+  return pair[index];
+}
+
+function actionDetail(action, nodeId) {
+  if (action === 'reset') {
+    return 'The node is stopped through its hosting controller and then started again. Persisted data, environment and configuration are preserved; nothing is deleted.';
+  }
+  if (action === 'start') {
+    return nodeId === 'all'
+      ? 'Nodes are started one at a time.'
+      : 'If the node is already online, no second instance is started. A stopped node is started through a hosting adapter that supports external starts.';
+  }
+  return 'The manager probes the node first. A reachable process is asked to restart itself; a stopped node is restarted only through a hosting adapter that supports external restart.';
+}
+
+/** Confirmation prompt for restart/reset (start needs no confirmation). */
+export function buildOperationPreviewEmbed({ bot, nodeId, nodes = [], action = 'restart' } = {}) {
+  const titleVerb = actionVerb(action, 0);
   const detail = nodes
     .map((node) => {
       const monitored = node.config?.healthUrl ? 'monitored' : 'no health URL';
@@ -123,28 +147,25 @@ export function buildRestartPreviewEmbed({ bot, nodeId, nodes = [] } = {}) {
 
   return {
     color: COLORS.neutral,
-    title: 'Confirm restart',
-    description: text(`Restart **${bot.botName}** (${bot.botId}) → **${target}**?`),
+    title: `Confirm ${actionVerb(action, 0).toLowerCase()}`,
+    description: text(`${titleVerb} **${bot.botName}** (${bot.botId}) → **${nodeId}**?`),
     fields: [
-      { name: 'Nodes', value: text(detail || 'none'), inline: false },
-      {
-        name: 'What happens',
-        value: text(
-          nodeId === 'all'
-            ? 'Nodes are restarted one at a time. The next node is only restarted after the previous one is verified online, so the remaining shards stay available.'
-            : 'The manager probes the node first. A reachable process is asked to restart itself; a stopped node is restarted only through a hosting adapter that supports external restart.',
-        ),
-        inline: false,
-      },
+      { name: 'Node', value: text(detail || 'none'), inline: false },
+      { name: 'What happens', value: text(actionDetail(action, nodeId)), inline: false },
     ],
     footer: { text: 'Expires in two minutes · only you can confirm' },
   };
 }
 
-export function buildRestartResultEmbed(result = {}) {
+export function buildRestartPreviewEmbed({ bot, nodeId, nodes = [] } = {}) {
+  return buildOperationPreviewEmbed({ bot, nodeId, nodes, action: 'restart' });
+}
+
+/** Result of start/restart/reset, for the requester and the alert channel. */
+export function buildOperationResultEmbed(result = {}, { action = 'restart' } = {}) {
   const nodes = result.nodeResults || (result.nodeId ? [result] : []);
   const fields = nodes.map((node) => ({
-    name: `${node.nodeId || 'node'} · ${node.ok ? 'restarted' : 'failed'}`,
+    name: `${node.nodeId || 'node'} · ${node.ok ? actionVerb(action, 1) : 'failed'}`,
     value: text(
       [
         `Code: ${node.code || 'unknown'}`,
@@ -165,12 +186,205 @@ export function buildRestartResultEmbed(result = {}) {
 
   return {
     color: result.ok ? COLORS.online : COLORS.offline,
-    title: result.ok ? 'Restart complete' : 'Restart failed',
+    title: result.ok ? `${actionVerb(action, 0)} complete` : `${actionVerb(action, 0)} failed`,
     description: text(result.message || 'No result message.'),
     fields: fields.slice(0, MAX_FIELDS),
     footer: { text: 'Recorded in the audit log' },
   };
 }
+
+export function buildRestartResultEmbed(result = {}) {
+  return buildOperationResultEmbed(result, { action: 'restart' });
+}
+
+/** `/bot info`: metadata, readiness, recent operations. */
+export function buildBotInfoEmbed({ bot, readiness = [], recentOperations = [] } = {}) {
+  const fields = [
+    {
+      name: 'Overview',
+      value: text(
+        [
+          `Application id: ${bot.discordApplicationId || 'N/A'}`,
+          `Provider: ${bot.hostingProvider || 'N/A'}`,
+          `Adapter: ${bot.managementAdapter || 'N/A'}`,
+          `Cooldown: ${bot.cooldownSeconds == null ? 'N/A' : `${bot.cooldownSeconds}s`}`,
+          `Enabled: ${bot.enabled === false ? 'no' : 'yes'}`,
+        ].join('\n'),
+      ),
+      inline: false,
+    },
+    {
+      name: 'Nodes',
+      value: text(
+        readiness.length
+          ? readiness
+              .map((entry, index) => {
+                const nodeId = entry.nodeId || index;
+                return `• ${nodeId} (${entry.adapter || 'none'}) — ${entry.monitoring ? 'monitored' : 'no health URL'}${entry.externalRestartAdapter ? ' · external restart' : ''}${entry.externalStartAdapter ? ' · external start' : ''}${entry.issues.length ? ` · ⚠ ${entry.issues.join(', ')}` : ''}`;
+              })
+              .join('\n')
+          : 'no nodes',
+      ),
+      inline: false,
+    },
+  ];
+
+  return {
+    color: COLORS.neutral,
+    title: `Info · ${bot.botName} (${bot.botId})`,
+    description: text(bot.botId ? `${bot.botName} is a registered ProjectHub bot.` : ''),
+    fields: fields.concat(operationsField(recentOperations)).slice(0, MAX_FIELDS),
+    footer: { text: 'PrimeBot support · internal' },
+  };
+}
+
+function operationsField(operations = []) {
+  if (!operations.length) return [{ name: 'Recent operations', value: 'none', inline: false }];
+  return [
+    {
+      name: `Recent operations (${operations.length})`,
+      value: text(
+        operations
+          .map((operation) => {
+            const at = operation.finishedAt || operation.startedAt || operation.updatedAt || null;
+            return `• ${operation.action} — ${operation.nodeId || 'all'} · ${operation.state}${at ? ` · ${relativeTime(at)}` : ''}${operation.code ? ` (${operation.code})` : ''}`;
+          })
+          .join('\n'),
+      ),
+      inline: false,
+    },
+  ];
+}
+
+/** `/bot stats`: overview, node status, performance, connectivity, operations. */
+export function buildStatsEmbed(result = {}) {
+  const nodes = result.nodes || [];
+  const online = nodes.filter((node) => node.isOnline);
+
+  const performance = nodes
+    .map((node) => {
+      const cpu = node.container?.cpuPercent ?? node.metrics?.cpuPercent;
+      const memoryRaw = node.container?.memoryBytes ?? node.metrics?.memoryBytes;
+      const memory = node.container?.memoryBytes ? formatBytes(node.container.memoryBytes) : node.metrics?.memoryBytes != null ? formatBytes(node.metrics.memoryBytes) : 'N/A';
+      return `• ${node.nodeId} — CPU ${formatPercent(cpu)} · RAM ${memory} · uptime ${node.uptimeMs == null ? 'N/A' : formatDuration(node.uptimeMs)}`;
+    })
+    .join('\n') || 'no nodes';
+
+  const connectivity = nodes
+    .map((node) => {
+      const gateway = node.metrics?.gatewayConnected == null ? 'N/A' : node.metrics.gatewayConnected ? 'connected' : 'disconnected';
+      const guilds = node.metrics?.guilds == null ? 'N/A' : node.metrics.guilds;
+      const shards = node.metrics?.shards == null ? 'N/A' : node.metrics.shards;
+      return `• ${node.nodeId} — gateway ${gateway} · guilds ${guilds} · shards ${shards}`;
+    })
+    .join('\n') || 'no nodes';
+
+  return {
+    color: COLORS.neutral,
+    title: `Stats · ${result.bot?.botName} (${result.bot?.botId})`,
+    description: text(
+      `${nodes.length} node${nodes.length === 1 ? '' : 's'} · ${online.length} online\nController checks reported live; a metric a node does not expose is shown as N/A.`,
+    ),
+    fields: [
+      {
+        name: 'Node status',
+        value: text(
+          nodes.map((node) => `• ${node.nodeId} — ${stateLabel(node.state)} · ${node.layer || 'ok'}${node.checkedAt ? ` · ${relativeTime(node.checkedAt)}` : ''}`).join('\n') || 'no nodes',
+        ),
+        inline: false,
+      },
+      { name: 'Performance', value: text(performance), inline: false },
+      { name: `Discord connectivity`, value: text(connectivity), inline: false },
+      { name: 'Recent operations', value: text(((result.recentOperations || []).length ? operationsField(result.recentOperations)[0].value : 'none')), inline: false },
+    ].slice(0, MAX_FIELDS),
+    footer: { text: 'A metric not reported by the node is N/A, never guessed' },
+  };
+}
+
+/** `/bot ping`: controller connectivity and latency per node. */
+export function buildPingEmbed(result = {}) {
+  const fields = (result.nodes || []).map((node) => ({
+    name: `${node.nodeId} · ${stateLabel(node.state)}`,
+    value: text(
+      [
+        `Controller reachable: ${node.controllerConnected ? 'yes' : 'no'}`,
+        `Latency: ${formatLatency(node.latencyMs)}`,
+        `Gateway: ${node.gatewayConnected == null ? 'N/A' : node.gatewayConnected ? 'connected' : 'disconnected'}`,
+        `Guilds: ${node.guilds == null ? 'N/A' : node.guilds}`,
+        `Shards: ${node.shards == null ? 'N/A' : node.shards}`,
+        `Checked: ${relativeTime(node.checkedAt, 'not checked')}`,
+      ].join('\n'),
+    ),
+    inline: false,
+  }));
+
+  if (!fields.length) fields.push({ name: 'Nodes', value: 'No nodes are registered.', inline: false });
+
+  return {
+    color: fields.some((field) => field.value.includes('reachable: no')) ? COLORS.offline : COLORS.online,
+    title: `Ping · ${result.bot?.botName} (${result.bot?.botId})`,
+    description: text('Controller-to-node round trip, measured now. Gateway status is what the node itself reports.'),
+    fields: fields.slice(0, MAX_FIELDS),
+    footer: { text: 'PrimeBot support · internal' },
+  };
+}
+
+/** `/bot nodes`: the selected bot's nodes and their statuses. */
+export function buildNodesEmbed(result = {}) {
+  return {
+    color: COLORS.neutral,
+    title: `Nodes · ${result.bot?.botName} (${result.bot?.botId})`,
+    description: text(`Adapter capability for this bot —${capabilityLine(result.bot)}`),
+    fields: (result.nodes || []).map((node) => ({
+      name: `${node.nodeId} · ${stateLabel(node.state)}`,
+      value: text(
+        [
+          `Adapter: ${node.adapter || 'none'}`,
+          `Layer: ${node.layer || 'none'}`,
+          `Identity: ${identityLabel(node)}`,
+          `Uptime: ${uptimeLabel(node)}`,
+          `Last check: ${relativeTime(node.checkedAt, 'not checked')}`,
+          `Last online: ${relativeTime(node.lastOnlineAt, 'never')}`,
+          `Detail: ${node.detail || 'none'}`,
+        ].join('\n'),
+      ),
+      inline: false,
+    })),
+    footer: { text: 'PrimeBot support · internal' },
+  };
+}
+
+function capabilityLine(bot) {
+  if (!bot?.managementAdapter) return ' none';
+  const capability = [];
+  if (bot.managementAdapter === 'http-graceful') capability.push('graceful restart');
+  if (bot.managementAdapter === 'docker-engine') capability.push('external restart', 'external start', 'reset', 'stats', 'logs');
+  if (!capability.length) capability.push('monitoring only');
+  return ` ${capability.join(', ')}`;
+}
+
+/** `/bot logs`: recent runtime output per node, or an honest refusal. */
+export function buildLogsEmbed(result = {}) {
+  const fields = (result.nodes || []).map((node) => {
+    const value = !node.ok
+      ? node.reason === 'logs_unsupported'
+        ? 'Logs are not exposed by this node’s adapter.'
+        : `Logs unavailable (${node.reason || 'unknown'}).`
+      : (node.lines || []).slice(-10).map((line) => `…${text(line, '').slice(-120)}`).join('\n') || '(no output)';
+    return { name: `${node.nodeId} · ${node.ok ? 'recent output' : 'unavailable'}`, value: text(value, '(no output)'), inline: false };
+  });
+
+  if (!fields.length) fields.push({ name: 'Nodes', value: 'No nodes are registered.', inline: false });
+
+  return {
+    color: COLORS.neutral,
+    title: `Logs · ${result.bot?.botName} (${result.bot?.botId})`,
+    description: text('The tail of each node’s runtime stderr/stdout, where an adapter exposes it. This can contain app output, so it is moderator-only.'),
+    fields: fields.slice(0, MAX_FIELDS),
+    footer: { text: 'PrimeBot support · internal' },
+  };
+}
+
 
 export function buildRegisterResultEmbed({ bot, created } = {}) {
   return {
@@ -246,3 +460,4 @@ export function buildNotice(message, { dangerous = false } = {}) {
     footer: { text: 'PrimeBot support · internal' },
   };
 }
+

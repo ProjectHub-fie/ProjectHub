@@ -306,3 +306,114 @@ export function describeStates(statuses = []) {
     .map(([state, count]) => `${count} ${state}`)
     .join(' · ') || 'no nodes';
 }
+
+// --- Statistics -------------------------------------------------------------
+//
+// A metric the managed process does not report is `null`, and the embeds render
+// it as `N/A`. The manager never guesses: nothing here fabricates a CPU figure
+// or reports a stale one as live.
+
+export function numOrNull(value) {
+  if (value == null || value === '') return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : null;
+}
+
+export function boolOrNull(value) {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === 1 || value === '1') return true;
+  if (value === 'false' || value === 0 || value === '0') return false;
+  return null;
+}
+
+/**
+ * Optional live metrics a bot health endpoint may report.
+ *
+ * Every field stays `null` when the node did not report it. The fields are
+ * advisory — the identity check already ran on the same body — and a node that
+ * reports nothing still gets an honest `N/A`.
+ */
+export function readHealthMetrics(body) {
+  if (!body || typeof body !== 'object') return EMPTY_METRICS;
+  return {
+    gatewayConnected: boolOrNull(body.connected ?? body.gatewayConnected ?? body.discordConnected),
+    shards: numOrNull(body.shards ?? body.shardCount),
+    guilds: numOrNull(body.guilds ?? body.guildCount),
+    latencyMs: numOrNull(body.latencyMs ?? body.ping ?? body.gatewayPingMs),
+    cpuPercent: numOrNull(body.cpuPercent ?? body.cpu ?? body.cpuUsagePercent),
+    memoryBytes: numOrNull(body.memoryBytes ?? body.memoryUsageBytes ?? body.memory),
+    uptimeSeconds: numOrNull(body.uptimeSeconds ?? body.uptime),
+    restartCount: numOrNull(body.restartCount ?? body.restarts),
+    lastRestartAt: body.lastRestartAt ?? body.lastRestart ?? null,
+    recentErrors: Array.isArray(body.recentErrors) ? body.recentErrors.filter((entry) => typeof entry === 'string') : null,
+  };
+}
+
+export const EMPTY_METRICS = {
+  gatewayConnected: null,
+  shards: null,
+  guilds: null,
+  latencyMs: null,
+  cpuPercent: null,
+  memoryBytes: null,
+  uptimeSeconds: null,
+  restartCount: null,
+  lastRestartAt: null,
+  recentErrors: null,
+};
+
+/**
+ * Turns a Docker `GET /containers/{id}/stats?stream=false` payload into the
+ * few fields the status embeds show. A first sample has no `precpu_stats`
+ * baseline, so CPU is left null rather than reported as 0.
+ */
+export function dockerStatsToMetrics(stats = {}) {
+  const cpu = stats.cpu_stats || {};
+  const precpu = stats.precpu_stats || {};
+  const memory = stats.memory_stats || {};
+
+  const precpuTotal = precpu.cpu_usage?.total_usage;
+  const prevSystem = precpu.system_cpu_usage;
+  const cpuDelta = (cpu.cpu_usage?.total_usage || 0) - (precpuTotal || 0);
+  const systemDelta = (cpu.system_cpu_usage || 0) - (prevSystem || 0);
+  // No `precpu_stats` baseline means no delta can be measured; report it as
+  // unknown rather than as a fabricated 0%.
+  const cpuPercent =
+    precpuTotal == null || prevSystem == null || systemDelta <= 0 || cpuDelta < 0
+      ? null
+      : (cpuDelta / systemDelta) * Number(cpu.online_cpus || 1) * 100;
+
+  const memoryBytes = memory.usage != null ? Number(memory.usage) : null;
+  const memoryLimit = memory.limit != null ? Number(memory.limit) : null;
+  const memoryPercent = memoryLimit > 0 && memoryBytes != null ? (memoryBytes / memoryLimit) * 100 : null;
+
+  return { cpuPercent, memoryBytes, memoryLimit, memoryPercent };
+}
+
+/** A readable byte amount, or `N/A` when the value is unknown. */
+export function formatBytes(bytes) {
+  if (bytes == null || !Number.isFinite(Number(bytes))) return 'N/A';
+  const value = Number(bytes);
+  if (value < 1024) return `${value} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let amount = value / 1024;
+  let unit = units[0];
+  for (let index = 1; index < units.length && amount >= 1024; index += 1) {
+    amount /= 1024;
+    unit = units[index];
+  }
+  return `${amount.toFixed(amount >= 10 ? 0 : 1)} ${unit}`;
+}
+
+/** A one-decimal percentage, or `N/A`. */
+export function formatPercent(value) {
+  if (value == null || !Number.isFinite(Number(value))) return 'N/A';
+  return `${Number(value).toFixed(1)}%`;
+}
+
+/** A latency in ms with a sensible form, or `N/A`. */
+export function formatLatency(ms) {
+  if (ms == null || !Number.isFinite(Number(ms)) || Number(ms) < 0) return 'N/A';
+  const amount = Number(ms);
+  return amount < 10 ? `${amount.toFixed(1)} ms` : `${Math.round(amount)} ms`;
+}

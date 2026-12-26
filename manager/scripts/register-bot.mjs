@@ -3,7 +3,7 @@
  * Registry administration from a trusted machine.
  *
  * Credentials must never be typed into a Discord option: the command payload is
- * stored by Discord and shown in its client. So `/register-bot` records the
+ * stored by Discord and shown in its client. So `/bot register` records the
  * metadata, and this script is how the health URLs, restart endpoints and node
  * credentials get in. The file is read locally, sealed with the manager's
  * encryption key, and nothing secret is printed.
