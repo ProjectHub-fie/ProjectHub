@@ -105,3 +105,6 @@ api-dist/
 .next/
 .nuxt/
 .vuepress/
+# Internal support-server manager: a separate process with its own database.
+# It is not part of the serverless web deployment and no api/ module imports it.
+/manager/

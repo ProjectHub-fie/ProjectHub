@@ -70,6 +70,11 @@ that a helper under `api/` must not be named `test*` whatever the ignore file sa
   shape (static author icon, real avatar as the image, relative footer
   timestamp, no `undefined`/`null`/`NaN`).
 
+- `manager-*.test.mjs` — the support-server manager (see below). No gateway and
+  no database: the restart controller runs against the real memory store, the
+  real service and the real WispByte adapter with an injected clock, and the
+  Postgres store test is skipped unless `MANAGER_DATABASE_URL` is set.
+
 ### The test-runner console
 
 `/pbad/tests` (owner only) runs a connected repository's test suite and shows the
@@ -273,6 +278,87 @@ The shape is enforced in three places that must agree:
 
 `tests/download-links.test.mjs` drives both mirrors with the same table, so a
 change to one that is not made to the other fails.
+
+## Multi-bot support manager (`manager/`)
+
+`manager/` is an internal support-server tool, not a PrimeBot feature. It is a
+standalone Discord process with its own application token (`MANAGER_BOT_TOKEN`),
+its own long-lived gateway connection, its own package and its own Postgres
+database (`MANAGER_DATABASE_URL`). It imports no managed bot, no `api/` route and
+no application database; the only shared file is the pure
+`api/_lib/db-url.js` normaliser. That is what lets it answer while ProjectHub,
+PrimeBot or any managed node is completely stopped, which is the only situation
+in which it matters. Do not add it to `bot/`, the dashboard, the website or any
+public help text.
+
+**Scope is one guild.** `SUPPORT_GUILD_ID` is required and has no default. The
+commands are registered with `Routes.applicationGuildCommands` against that
+guild, and startup PUTs `[]` to `Routes.applicationCommands` so a global
+registration cannot survive. The registration is not the boundary: every
+interaction — slash command, button press, autocomplete — checks the guild again
+and refuses DMs and every other server, including for the owner. All replies are
+ephemeral.
+
+**Authorization is per command and per bot.** `MANAGER_OWNER_IDS` alone can run
+`/register-bot` and `/unregister-bot`; staff are refused those. Restarts, status
+and audit accept `MANAGER_STAFF_USER_IDS` / `MANAGER_STAFF_ROLE_IDS` as global
+grants, plus a bot's own `authorized_users` / `authorized_roles`, which apply to
+that bot only. `/status-all` requires a global grant; `/audit` scoped to a bot is
+readable by that bot's grant, and a per-bot grant is never a global audit grant.
+
+**The commands** are `/restart bot:<id> node:<id|all>`, `/status bot:<id>`,
+`/status-all`, `/register-bot`, `/unregister-bot` and `/audit`. A restart needs a
+one-time confirmation button bound to the actor, guild and target; the row is
+consumed atomically, and the ownership check happens before `deferUpdate` so a
+stranger's click cannot edit the requester's prompt. Cooldowns are per bot, with
+an optional per-node `cooldownSeconds`, and one active root operation per bot is
+enforced by a partial unique index (`scope <> 'child'`) in Postgres, not only by
+an in-process check.
+
+**The restart order is the contract**, in `manager/lib/controller.js`: validate
+ids → authorize → reject duplicate/cooldown → probe container and health →
+graceful restart only if reachable → external restart only through an adapter
+that supports it → never POST to a stopped node → poll recovery → verify
+identity → report → audit. `combineHealthSignals` turns a running container with
+a dead process into `degraded`/`process`, a stopped container into
+`stopped`/`container`, and a timeout into `unreachable`/`network`; reading only
+the container state would show a green tile for a crash loop.
+
+**Adapters** (`manager/lib/adapters/`) are provider-independent:
+`getStatus`, `getHealth`, `restart`, plus `supportsGracefulRestart` /
+`supportsExternalRestart`. `http-graceful` signs a request (HMAC over method,
+path, timestamp, nonce and body hash; the verifier enforces clock skew and a
+nonce cache) to an endpoint the operator supplies — this repository does not
+install one inside a managed bot. `docker-engine` is the only adapter that can
+start a stopped node: Docker's documented `POST /containers/{id}/restart` over a
+Unix socket or TLS; plaintext to a non-loopback daemon is refused. `wispbyte`
+has **no** external restart because WispByte publishes no supported
+authenticated restart API, and `manual` is monitoring-only. Neither invents an
+endpoint: they return `external_restart_unavailable` with a reason, and a stopped
+WispByte node must be restarted from the panel. New providers are additions to
+`createAdapterRegistry`, nothing else.
+
+**Storage** is the manager's own database, created lazily by
+`manager/lib/store-postgres.js`: `manager_bots`, `manager_nodes`,
+`manager_operations`, `manager_node_status`, `manager_audit_log`,
+`manager_confirmations`. Node credentials are AES-256-GCM sealed under
+`MANAGER_ENCRYPTION_KEY`; the column is ciphertext and `publicBotView` strips
+every credential and URL before an embed sees a record. Audit rows carry the
+actor, guild, action, bot, node, outcome, code and a small non-secret detail.
+Node URLs and credentials are never accepted as Discord options — that would put
+them in Discord's stored payload — so `/register-bot` sets metadata and
+`manager/scripts/register-bot.mjs --file ...` applies node configuration from a
+trusted machine. `/status` reports uptime anchored to the first online
+observation, the last successful check and the failure layer. A restart failure
+(including a recovery timeout) is also mirrored to `MANAGER_ALERT_CHANNEL_ID`
+when set, with `allowed_mentions` pinned off; the alert is best-effort and never
+changes the result.
+
+`manager/README.md` is the operational document and the provider support report.
+Keep it out of public surfaces: `tests/manager-commands.test.mjs` asserts the
+public bot help text and the root README do not mention these commands, that the
+manager imports no `bot/` module, reads no `process.env.DATABASE_URL`, and
+depends only on its own four packages.
 
 ## Auth architecture
 

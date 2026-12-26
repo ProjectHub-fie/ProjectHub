@@ -41,6 +41,11 @@
 /.vercel/
 /.netlify/
 
+# The support-server manager is a separate deployment: its own application
+# token, its own package and its own database. Nothing under `bot/` imports it,
+# so it does not belong on the ProjectHub bot host.
+/manager/
+
 # Deployment files for other hosts
 /.replit
 /Dockerfile

@@ -1,0 +1,179 @@
+/**
+ * Command surface, embed safety and the independence contract.
+ *
+ * Three properties are pinned here:
+ *   - the commands are guild-only and registered against one guild, never
+ *     globally;
+ *   - no embed can leak a credential, a URL or an `undefined`;
+ *   - the manager imports no managed bot, no application database, and no
+ *     project dependency, so a stopped ProjectHub cannot stop it.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve, join } from 'node:path';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..');
+const source = (relative) => readFileSync(resolve(root, relative), 'utf8');
+
+const { commandDefinitions, COMMAND_NAMES, buildConfirmComponents, parseButtonId, parseNodeList, COMPONENT_KIND } = await import(
+  '../manager/lib/commands.js'
+);
+const { buildStatusEmbed, buildStatusAllEmbed, buildRestartPreviewEmbed, buildRestartResultEmbed, buildAuditEmbed, buildNotice } = await import(
+  '../manager/lib/embeds.js'
+);
+
+function walk(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      if (entry !== 'node_modules') walk(full, out);
+    } else {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function assertCleanEmbed(embed, label) {
+  const serialized = JSON.stringify(embed);
+  for (const forbidden of ['undefined', 'null', 'NaN', 'secret-', 'http://', 'https://']) {
+    assert.equal(serialized.includes(forbidden), false, `${label} contains ${forbidden}: ${serialized}`);
+  }
+}
+
+test('the six required commands exist and are guild-only', () => {
+  const definitions = commandDefinitions();
+  assert.deepEqual(definitions.map((entry) => entry.name).sort(), [...COMMAND_NAMES].sort());
+  for (const definition of definitions) {
+    assert.equal(definition.dm_permission, false, `${definition.name} must not work in DMs`);
+    assert.deepEqual(definition.contexts, [0], `${definition.name} must be a guild command`);
+    assert.equal(definition.default_member_permissions, null);
+    assert.ok(definition.description);
+  }
+
+  const restart = definitions.find((entry) => entry.name === 'restart');
+  assert.deepEqual(restart.options.map((option) => option.name), ['bot', 'node', 'reason']);
+  assert.equal(restart.options[1].autocomplete, true);
+});
+
+test('registration is guild-scoped and clears any global command', () => {
+  const index = source('manager/index.js');
+  assert.match(index, /Routes\.applicationGuildCommands\(applicationId, config\.supportGuildId\)/);
+  assert.match(index, /Routes\.applicationCommands\(applicationId\), \{ body: \[\] \}/);
+  assert.doesNotMatch(index, /applicationCommands\([^)]*commandDefinitions/);
+  assert.match(index, /SUPPORT_GUILD_ID/);
+});
+
+test('the support guild, owner list and encryption key have no default', async () => {
+  const { loadManagerConfig, missingManagerEnvironment } = await import('../manager/lib/config.js');
+  const environment = {
+    MANAGER_BOT_TOKEN: 'token',
+    MANAGER_DATABASE_URL: 'postgres://manager.example/db',
+    MANAGER_ENCRYPTION_KEY: 'key',
+    MANAGER_OWNER_IDS: '333333333333333333',
+  };
+
+  assert.deepEqual(missingManagerEnvironment(environment), ['SUPPORT_GUILD_ID']);
+  assert.equal(loadManagerConfig(environment).supportGuildId, '');
+
+  const configured = loadManagerConfig({ ...environment, SUPPORT_GUILD_ID: '111111111111111111' });
+  assert.equal(configured.supportGuildId, '111111111111111111');
+  assert.deepEqual(missingManagerEnvironment({ ...environment, SUPPORT_GUILD_ID: '111111111111111111' }), []);
+
+  const withoutKey = { ...environment, SUPPORT_GUILD_ID: '111111111111111111' };
+  delete withoutKey.MANAGER_ENCRYPTION_KEY;
+  assert.deepEqual(missingManagerEnvironment(withoutKey), ['MANAGER_ENCRYPTION_KEY']);
+});
+
+test('button ids carry only a confirmation id and round-trip', () => {
+  const rows = buildConfirmComponents(COMPONENT_KIND.RESTART, 'abc-123');
+  const customIds = rows[0].components.map((component) => component.custom_id);
+  assert.deepEqual(customIds, ['mgr:restart:confirm:abc-123', 'mgr:restart:cancel:abc-123']);
+  assert.deepEqual(parseButtonId(customIds[0]), { kind: 'restart', decision: 'confirm', jti: 'abc-123' });
+  assert.equal(parseButtonId('mgr:restart:maybe:abc'), null);
+  assert.equal(parseButtonId('mgr:shutdown:confirm:abc'), null);
+  assert.equal(parseButtonId('random'), null);
+  assert.deepEqual(parseNodeList(' sn1, sn2,sn1 ').map((node) => node.nodeId), ['sn1', 'sn2']);
+});
+
+test('status and audit embeds are clean and show the failure layer, not a secret', () => {
+  const status = buildStatusEmbed({
+    bot: { botId: 'primebot', botName: 'PrimeBot', hostingProvider: 'docker', managementAdapter: 'docker-engine' },
+    summary: '1 online · 1 stopped',
+    nodes: [
+      { nodeId: 'sn1', adapter: 'docker-engine', state: 'online', layer: 'none', detail: 'ok', identityVerified: true, identityState: 'match', uptimeMs: 90_000, checkedAt: '2026-01-01T00:00:00.000Z', lastOnlineAt: '2026-01-01T00:00:00.000Z' },
+      { nodeId: 'sn2', adapter: 'wispbyte', state: 'stopped', layer: 'container', detail: 'container_exited', identityVerified: false, identityState: 'unknown', uptimeMs: null },
+    ],
+  });
+  assertCleanEmbed(status, 'status embed');
+  assert.match(JSON.stringify(status), /stopped/);
+  assert.match(JSON.stringify(status), /container/);
+  assert.match(JSON.stringify(status), /<t:\d+:R>/, 'status shows relative check timestamps');
+
+  const audit = buildAuditEmbed({
+    entries: [
+      { action: 'restart', outcome: 'succeeded', actorTag: 'staff#0001', botId: 'primebot', nodeId: 'sn1', code: 'restarted', at: '2026-01-01T00:00:00.000Z' },
+      { action: 'restart', outcome: 'denied', actorTag: 'stranger#0001', botId: 'primebot', code: 'not_authorized', at: '2026-01-01T00:00:00.000Z' },
+    ],
+  });
+  assertCleanEmbed(audit, 'audit embed');
+  assert.match(JSON.stringify(audit), /denied/);
+});
+
+test('restart embeds never render an undefined node or a credential', () => {
+  const preview = buildRestartPreviewEmbed({
+    bot: { botId: 'primebot', botName: 'PrimeBot', managementAdapter: 'docker-engine' },
+    nodeId: 'all',
+    nodes: [
+      { nodeId: 'sn1', adapter: 'docker-engine', config: { healthUrl: 'https://sn1.example/health', expectedApplicationId: '123456789012345678' } },
+      { nodeId: 'sn2', adapter: 'wispbyte', config: {} },
+    ],
+  });
+  assertCleanEmbed(preview, 'preview embed');
+
+  const failed = buildRestartResultEmbed({ ok: false, code: 'external_restart_unavailable', message: 'No external restart is configured.' });
+  assertCleanEmbed(failed, 'failed restart embed');
+  assert.match(JSON.stringify(failed), /external_restart_unavailable/);
+
+  assertCleanEmbed(buildStatusAllEmbed({ entries: [] }), 'empty status-all embed');
+  assertCleanEmbed(buildNotice('Nothing to do.'), 'notice embed');
+});
+
+test('the public bot help menu is unchanged', () => {
+  const messageCreate = source('bot/events/messageCreate.js');
+  const helpBlock = messageCreate.slice(messageCreate.indexOf("case 'help'"), messageCreate.indexOf('default:'));
+  assert.doesNotMatch(helpBlock, /restart|status-all|register-bot|unregister-bot|manager/i);
+});
+
+test('the manager imports no managed bot and no application database', () => {
+  const files = walk(resolve(root, 'manager')).filter((file) => file.endsWith('.js') || file.endsWith('.mjs'));
+  assert.ok(files.length > 10);
+  for (const file of files) {
+    const relative = file.slice(root.length + 1).split('\\').join('/');
+    const text = readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, /from\s+['"][^'"]*\bbot\//, `${relative} imports a managed bot`);
+    assert.doesNotMatch(text, /process\.env\.DATABASE_URL/, `${relative} reads the application database`);
+    assert.doesNotMatch(text, /process\.env\.MANAGER_DATABASE_URL\s*\|\|/, `${relative} falls back to a database URL`);
+
+    const apiImports = [...text.matchAll(/from\s+'(?:\.\.\/)+api\/([^']+)'/g)].map((match) => match[1]);
+    for (const imported of apiImports) {
+      assert.equal(imported, '_lib/db-url.js', `${relative} imports ${imported} from the website`);
+    }
+  }
+});
+
+test('the manager package carries only its own runtime dependencies', () => {
+  const manifest = JSON.parse(source('manager/package.json'));
+  assert.deepEqual(Object.keys(manifest.dependencies).sort(), ['debug', 'discord.js', 'dotenv', 'postgres']);
+  assert.equal(manifest.scripts.start, 'node index.js');
+});
+
+test('the support manager is absent from the public feature surfaces', () => {
+  const readme = source('Readme.md');
+  assert.doesNotMatch(readme, /register-bot|\/status-all|multi-bot|Multi-Bot/i);
+  const botReadme = source('bot/README.md');
+  assert.doesNotMatch(botReadme, /register-bot|status-all/i);
+});
