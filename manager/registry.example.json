@@ -24,7 +24,8 @@
             "signingSecret": "replace-with-a-long-random-secret",
             "dockerCa": "",
             "dockerCert": "",
-            "dockerKey": ""
+            "dockerKey": "",
+            "databaseUrl": "postgres://botdb:secret@db.example.internal/primebot"
           }
         },
         "sn2": {

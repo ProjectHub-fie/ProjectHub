@@ -83,7 +83,7 @@ test('one `/bot` command carries every subcommand, all guild-only', () => {
   const subcommandNames = botCommand.options.map((option) => option.name);
   assert.deepEqual(subcommandNames, SUBCOMMANDS);
   for (const option of botCommand.options) {
-    assert.equal(option.type, 1, `${option.name} must be a subcommand`);
+    assert.ok([1, 2].includes(option.type), `${option.name} must be a subcommand or subcommand group`);
     assert.ok(option.description);
   }
 
@@ -102,6 +102,17 @@ test('one `/bot` command carries every subcommand, all guild-only', () => {
   for (const name of READ_SUBCOMMANDS) {
     const sub = botCommand.options.find((option) => option.name === name);
     if (name === 'list') continue;
+    if (name === 'db') {
+      // The `db` entry is a subcommand group; every view still autocompletes
+      // bot-name from the registry.
+      for (const view of ['overview', 'stats', 'usage', 'optimize', 'report']) {
+        const nested = sub.options.find((option) => option.name === view);
+        assert.ok(nested, `db.${view} exists`);
+        assert.equal(nested.type, 1, `db.${view} must be a subcommand`);
+        assert.equal(nested.options.find((option) => option.name === 'bot-name').autocomplete, true, `db.${view} bot-name`);
+      }
+      continue;
+    }
     assert.equal(sub.options.find((option) => option.name === 'bot-name').autocomplete, true, name);
   }
 

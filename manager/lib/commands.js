@@ -23,7 +23,7 @@ export const COMMAND_NAME = 'bot';
 export const COMMAND_NAMES = [COMMAND_NAME];
 
 /** Read-only subcommands: any moderator may run them once authorized. */
-export const READ_SUBCOMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs'];
+export const READ_SUBCOMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs', 'db'];
 /** Operational subcommands: require an operational (not just read-only) grant. */
 export const OPERATE_SUBCOMMANDS = ['start', 'restart', 'reset'];
 /** Owner-only subcommands. */
@@ -43,6 +43,7 @@ const GUILD_ONLY = {
 };
 
 const SUBCOMMAND = { type: 1 };
+const SUBCOMMAND_GROUP = { type: 2 };
 
 function stringOption(name, description, { required = false, autocomplete = false, maxLength = null } = {}) {
   const option = { type: 3, name, description, required };
@@ -80,6 +81,18 @@ export function commandDefinitions() {
         { ...SUBCOMMAND, name: 'ping', description: 'Check controller connectivity and latency.', options: [botNameOption({ required: true })] },
         { ...SUBCOMMAND, name: 'nodes', description: 'The selected bot’s nodes and their individual statuses.', options: [botNameOption({ required: true })] },
         { ...SUBCOMMAND, name: 'logs', description: 'Recent runtime errors and operational logs.', options: [botNameOption({ required: true }), integerOption('limit', 'How many log lines', { min: 1, max: 50 })] },
+        {
+          ...SUBCOMMAND_GROUP,
+          name: 'db',
+          description: 'Database health, usage and optimization across the bot’s registered databases.',
+          options: [
+            { ...SUBCOMMAND, name: 'overview', description: 'Database health across the bot’s registered databases.', options: [botNameOption({ required: true })] },
+            { ...SUBCOMMAND, name: 'stats', description: 'Database performance statistics.', options: [botNameOption({ required: true })] },
+            { ...SUBCOMMAND, name: 'usage', description: 'Monthly usage and quota projection.', options: [botNameOption({ required: true })] },
+            { ...SUBCOMMAND, name: 'optimize', description: 'Non-destructive optimization diagnostics (audited).', options: [botNameOption({ required: true })] },
+            { ...SUBCOMMAND, name: 'report', description: 'Full database usage and optimization report (audited).', options: [botNameOption({ required: true })] },
+          ],
+        },
         { ...SUBCOMMAND, name: 'start', description: 'Start one offline node through its hosting controller.', options: [botNameOption({ required: true }), nodeNameOption()] },
         { ...SUBCOMMAND, name: 'restart', description: 'Restart exactly one node of one bot.', options: [botNameOption({ required: true }), nodeNameOption(), stringOption('reason', 'Why (audited)', { maxLength: 200 })] },
         { ...SUBCOMMAND, name: 'reset', description: 'Controlled recovery/reset of one node (confirmation required).', options: [botNameOption({ required: true }), nodeNameOption(), stringOption('reason', 'Why (audited)', { maxLength: 200 })] },
@@ -149,6 +162,11 @@ export function parseNodeList(value) {
 /** The subcommand name of an interaction, without discord.js types. */
 export function subcommandOf(interaction) {
   return interaction?.options?.getSubcommand?.() ?? null;
+}
+
+/** The subcommand group of an interaction (e.g. `db` for `/bot db stats`). */
+export function subcommandGroupOf(interaction) {
+  return interaction?.options?.getSubcommandGroup?.() ?? null;
 }
 
 /** Reads an option from a chat-input interaction without discord.js types. */

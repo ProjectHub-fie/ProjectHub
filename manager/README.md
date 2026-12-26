@@ -149,8 +149,46 @@ offline. It is `Unknown`, with the missing field named by `nodeReadiness`.
 | `MANAGER_CONFIRMATION_TTL_MS` | no | Confirmation lifetime, `120000` |
 | `MANAGER_ALERT_CHANNEL_ID` | no | Support channel that also receives restart/reset failures (including recovery timeouts); `allowed_mentions` is pinned off |
 | `MANAGER_STATUS_CONCURRENCY` | no | How many nodes `/bot list` probes at once, `4` |
+| `NEON_API_KEY` | no² | Neon API key; enables measured `consumption_history` usage for Neon-hosted databases (`/bot db usage`) |
+| `NEON_PROJECT_IDS` | no | Comma-separated Neon project ids; unset means the whole organization |
+| `NEON_ORG_ID` | no | Narrow the org-wide Neon usage read to one organization |
+| `MANAGER_NEON_QUOTA` | no | Operator-set monthly compute-hour ceiling for Neon databases, used only for threshold/projection warnings (an estimate, never a provider claim) |
 
 ¹ Exactly one of `DATABASE_URL` or `MANAGER_DATABASE_URL` is required.
+² `NEON_*` is only read by the manager when a registered node carries a Neon
+connection string credential.
+
+### Database usage and optimization
+
+`/bot db` runs read-only diagnostics against every database a bot uses: the
+encrypted per-node `databaseUrl` credential when one is set, otherwise the
+manager's own connection. A node's database is therefore discovered from the
+registry — never hardcoded, and never named in a Discord option.
+
+- **Provider detection** — a `neon.tech` connection string is treated as Neon;
+  everything else is generic Postgres.
+- **Usage** — Neon usage comes from the documented
+  `consumption_history/v2` endpoint when `NEON_API_KEY` is set, measured
+  compute/storage/transfer only. Generic Postgres has no provider quota, so the
+  view reports measured SQL activity and marks any projection as an estimate;
+  it never derives compute credits from SQL counts, and it never claims a
+  remaining quota the provider does not expose.
+- **Statistics** — native catalog views (`pg_stat_database`,
+  `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_activity`,
+  `pg_database_size`): connections and idle share, transactions, cache-hit
+  ratio, database size, long queries.
+- **Optimize** — *diagnostics only*: sequential-scan and low-index heuristic
+  candidates, least-used indexes and duplicate index candidates, long queries,
+  idle connections. Every finding is a suggestion that must be verified against
+  a query plan; no index is created, dropped or altered, and no row, table or
+  column is ever deleted automatically.
+- **Thresholds** — usage warnings at 50 / 70 / 85 / 95 % when a quota is
+  configured, with an estimated month-end and exhaustion date (linear rate).
+
+A connection string is a credential and is only ever stored encrypted under
+`credentials.databaseUrl` (added by the CLI registration script). It is never
+rendered: `publicBotView` strips credentials and the database embeds only ever
+show names and numbers.
 
 Nothing secret belongs in a tracked file. Changing `MANAGER_ENCRYPTION_KEY`
 makes every stored node credential unreadable; rotate the credentials with it.
@@ -230,6 +268,11 @@ need an operate grant on that bot. Owner-only subcommands are
 | `/bot ping bot-name:<id>` | any grant | Controller connectivity and gateway latency per node. |
 | `/bot nodes bot-name:<id>` | any grant | Node-by-node state and last check. |
 | `/bot logs bot-name:<id> [limit]` | any grant | Container logs tail from adapters that implement `getLogs`; honest `logs_unsupported` otherwise. |
+| `/bot db overview bot-name:<id>` | any grant | Database health across the bot’s registered databases. |
+| `/bot db stats bot-name:<id>` | any grant | Per-database performance statistics from native catalog views. |
+| `/bot db usage bot-name:<id>` | any grant | Monthly usage and quota projection (measured only; estimates are labelled). |
+| `/bot db optimize bot-name:<id>` | any grant | Non-destructive optimization diagnostics and suggestions (audited). |
+| `/bot db report bot-name:<id>` | any grant | Combined usage, performance and optimization report (audited). |
 | `/bot audit [bot-name] [limit]` | any grant | Recent operations and registry entries. |
 | `/bot start bot-name:<id> node-name:<node>` | operate grant | Starts one stopped node through a provider adapter that supports external start; a no-op (`already_running`) when it is already online. |
 | `/bot restart bot-name:<id> node-name:<node> [reason]` | operate grant | Probes the node, asks for confirmation, restarts gracefully if reachable or through an external adapter if stopped, waits for recovery, verifies identity, reports and audits. |

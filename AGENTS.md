@@ -352,11 +352,33 @@ actor, guild, action, bot, node, outcome, code and a small non-secret detail.
 Node URLs and credentials are never accepted as Discord options — that would put
 them in Discord's stored payload — so `/register-bot` sets metadata and
 `manager/scripts/register-bot.mjs --file ...` applies node configuration from a
-trusted machine. `/status` reports uptime anchored to the first online
+trusted machine. A node credential may carry a `databaseUrl`; `db-service.js`
+resolves a bot's databases as that encrypted per-node URL when set, else the
+manager's own connection URL from `lib/config.js` — the registry, never a
+Discord option, is the single source of truth for which database a bot uses.
+`/status` reports uptime anchored to the first online
 observation, the last successful check and the failure layer. A restart failure
 (including a recovery timeout) is also mirrored to `MANAGER_ALERT_CHANNEL_ID`
 when set, with `allowed_mentions` pinned off; the alert is best-effort and never
 changes the result.
+
+`/bot db [overview|stats|usage|optimize|report]` is the database diagnostic
+suite, wired as a subcommand group in `manager/lib/commands.js` and routed by
+`manager/handlers/interaction.js` through `service.dbConsole` /
+`manager/lib/db-service.js`. It is strictly read-only and the "database is a
+credential" rules are the same as a MEGA link: a connection string is stored
+encrypted under `credentials.databaseUrl` and is never echoed, never accepted as
+a Discord option, and never reaches an embed. Provider numbers must be honest:
+Neon usage (`db-neon.js`) only ever comes from Neon's documented
+`consumption_history/v2` endpoint when `NEON_API_KEY` is set, generic Postgres
+has no provider quota (so any percentage is N/A, not a guess), and SQL counts
+from `db-scan.js` are surfaced as statistics, never as compute credits.
+`db-metrics.js` (thresholds/projection), `db-report.js` (embeddable report shape)
+and the embeds are driven with injected fakes in `tests/manager-database.test.mjs`.
+`MANAGER_NEON_QUOTA` is an operator estimate for warning thresholds only.
+`db-report.js`/`db-service.js` import `api/_lib/db-url.js` (`_lib/db-url.js` is
+the one pure module the manager may reach into), preserving the independence
+contract that `tests/manager-commands.test.mjs` asserts.
 
 `manager/README.md` is the operational document and the provider support report.
 Keep it out of public surfaces: `tests/manager-commands.test.mjs` asserts the

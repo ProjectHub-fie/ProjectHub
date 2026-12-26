@@ -456,7 +456,141 @@ export function buildNotice(message, { dangerous = false } = {}) {
   return {
     color: dangerous ? COLORS.danger : COLORS.neutral,
     title: dangerous ? 'Refused' : 'Manager',
-    description: text(message || 'Nothing to do.'),
+    description: text(message),
+    footer: { text: 'PrimeBot support · internal' },
+  };
+}
+
+const DB_KIND_TITLES = {
+  overview: 'Database health',
+  stats: 'Database statistics',
+  usage: 'Database usage',
+  optimize: 'Database optimization',
+  report: 'Database report',
+};
+
+const LEVEL_LABELS = {
+  emergency: '🚨 emergency',
+  critical: '🔴 critical',
+  warning: '🟠 warning',
+  notice: '🟡 notice',
+  ok: '🟢 ok',
+  unknown: 'N/A',
+};
+
+function dbLevelLabel(level) {
+  return LEVEL_LABELS[level] || 'N/A';
+}
+
+function percentage(value) {
+  if (value == null || !Number.isFinite(Number(value))) return 'N/A';
+  return formatPercent(value);
+}
+
+function era(iso) {
+  const millis = new Date(iso).getTime();
+  if (!iso || !Number.isFinite(millis)) return 'N/A';
+  return `<t:${Math.floor(millis / 1000)}:R>`;
+}
+
+function performanceLines(entry) {
+  const performance = entry.performance || {};
+  const connections = performance.connections || {};
+  const transactions = performance.transactions || {};
+  const lines = [
+    `Provider: ${performance.provider || entry.provider || 'N/A'}${performance.version ? ` (PostgreSQL ${performance.version})` : ''}`,
+    `Connections: ${connections.total ?? 'N/A'} · idle share ${percentage((connections.idleFraction ?? null) * 100)}`,
+    `Transactions: ${transactions.committed ?? 'N/A'} committed · ${transactions.rolledBack ?? 'N/A'} rolled back · ${transactions.deadlocks ?? 'N/A'} deadlocks`,
+    `Cache hit ratio: ${percentage((performance.cacheHitRatio ?? null) * 100)}`,
+    `Size: ${formatBytes(performance.databaseBytes ?? null)}`,
+  ];
+  if ((performance.unavailable || []).length) {
+    lines.push(`Unavailable: ${performance.unavailable.map((entry) => entry.key).join(', ')}`);
+  }
+  return lines;
+}
+
+function usageLines(entry) {
+  const usage = entry.usage || {};
+  if (!usage.available) {
+    return [`Usage: unavailable${usage.reason === 'neon_api_key_missing' ? ' (NEON_API_KEY not configured for this provider)' : ''}`];
+  }
+  const measured = usage.measured || {};
+  const summary = usage.summary || {};
+  const compute = measured.computeTimeSeconds != null ? `${(measured.computeTimeSeconds / 3600).toFixed(2)} h` : 'N/A';
+  const bytes = measured.storageBytes != null ? formatBytes(measured.storageBytes) : 'N/A';
+  const transfer = measured.transferBytes != null ? formatBytes(measured.transferBytes) : 'N/A';
+  const level = usage.quota != null ? dbLevelLabel(summary.level) : 'N/A (no quota reported)';
+  const projection =
+    summary.projectedMonth != null
+      ? `projected month-end ${(summary.projectedMonth / 3600).toFixed(1)} h (estimated)${summary.exhaustionDate ? ` · exhaustion ${era(summary.exhaustionDate)}` : ''}`
+      : 'no projection (no quota reported)';
+  return [
+    `Compute: ${compute} · Storage: ${bytes} · Transfer: ${transfer}`,
+    `Level: ${level}`,
+    `Trend: ${projection}`,
+    'Figures are measured, not derived from SQL counts.',
+  ];
+}
+
+function optimizeLines(entry) {
+  const performance = entry.performance || {};
+  const candidates = performance.indexCandidates || [];
+  const leastUsed = performance.leastUsedIndexes || [];
+  const duplicates = performance.duplicateIndexes || [];
+  const longQueries = performance.longQueries || [];
+  const lines = [];
+  if (candidates.length) {
+    lines.push(`Index candidates (review): ${candidates.slice(0, 4).map((row) => row.table).join(', ')}`);
+  }
+  if (leastUsed.length) {
+    lines.push(`Least-used indexes (review): ${leastUsed.slice(0, 4).map((row) => row.index).join(', ')}`);
+  }
+  if (duplicates.length) {
+    lines.push(`Duplicate-index candidates (review): ${duplicates.map((row) => row.table).join(', ')}`);
+  }
+  if (longQueries.length) {
+    lines.push(`Long queries: ${longQueries.length} over 30s`);
+  }
+  if (!lines.length) lines.push('No obvious optimization candidates found.');
+  lines.push('Diagnostics only — nothing was changed; verify against a query plan before acting.');
+  return lines;
+}
+
+/**
+ * The embed behind `/bot db` views.
+ *
+ * Everything rendered comes from measured/estimated numbers in the report;
+ * connection strings and credentials never reach a field. A metric the provider
+ * does not expose renders as `N/A`, never as a fabricated number.
+ */
+export function buildDatabaseEmbed(report = {}) {
+  const databases = report.databases || [];
+  const overall = report.overall || {};
+  const fields = [];
+  for (const entry of databases.slice(0, 8)) {
+    fields.push({
+      name: `${entry.name || 'database'} · ${entry.provider || 'N/A'} · node${entry.nodes?.length === 1 ? '' : 's'} ${entry.nodes?.length ? entry.nodes.join(', ') : 'N/A'}`,
+      value: text(
+        [
+          ...(report.kind === 'usage' || report.kind === 'report' ? usageLines(entry) : []),
+          ...(report.kind === 'overview' || report.kind === 'report' ? performanceLines(entry) : []),
+          ...(report.kind === 'stats' ? performanceLines(entry) : []),
+          ...(report.kind === 'optimize' || report.kind === 'report' ? optimizeLines(entry) : []),
+        ].join('\n'),
+      ),
+      inline: false,
+    });
+  }
+  if (!fields.length) {
+    fields.push({ name: 'Databases', value: 'No registered databases for this bot.', inline: false });
+  }
+  const summaryLine = `Databases: ${overall.count ?? 0} · overall ${dbLevelLabel(overall.level)}`;
+  return {
+    color: COLORS.neutral,
+    title: DB_KIND_TITLES[report.kind] || 'Database',
+    description: text(`${summaryLine} · measured figures only; estimates are labelled as such.`),
+    fields,
     footer: { text: 'PrimeBot support · internal' },
   };
 }

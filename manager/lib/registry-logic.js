@@ -34,7 +34,7 @@ export const NODE_CONFIG_KEYS = [
   'cooldownSeconds',
 ];
 
-export const NODE_CREDENTIAL_KEYS = ['signingSecret', 'dockerCa', 'dockerCert', 'dockerKey', 'apiToken'];
+export const NODE_CREDENTIAL_KEYS = ['signingSecret', 'dockerCa', 'dockerCert', 'dockerKey', 'apiToken', 'databaseUrl'];
 
 export function normalizeBotId(value) {
   return String(value ?? '').trim().toLowerCase();

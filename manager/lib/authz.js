@@ -15,7 +15,7 @@
  */
 
 /** Read-only subcommands under `/bot`. A read-only moderator may run these. */
-export const READ_COMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs', 'audit'];
+export const READ_COMMANDS = ['list', 'info', 'status', 'stats', 'ping', 'nodes', 'logs', 'db', 'audit'];
 /** Operational subcommands: start, restart and reset need an operational grant. */
 export const OPERATE_COMMANDS = ['start', 'restart', 'reset'];
 export const OWNER_COMMANDS = ['register', 'unregister'];

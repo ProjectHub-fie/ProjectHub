@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import { authorizeCommand, visibleBots } from './authz.js';
 import { inspectBot, previewOperation, restartAllNodes, restartNode, startNode, resetNode } from './controller.js';
+import { createDbDiagnostics } from './db-service.js';
 import { computeUptime, describeStates, dockerStatsToMetrics } from './health.js';
 import { normalizeBotId, normalizeNodeId, nodeReadiness, publicBotView, validateBotRecord } from './registry-logic.js';
 
@@ -90,8 +91,12 @@ export function createManagerService({
   sleep,
   fetchImpl,
   newId = () => randomUUID(),
+  openSql = null,
+  dbEnv = process.env,
+  dbFetchImpl = fetch,
 }) {
   const now = () => Number(clock());
+  const dbDiagnostics = createDbDiagnostics({ store, config, env: dbEnv, fetchImpl: dbFetchImpl, openSql });
 
   async function audit(actor, entry) {
     await store
@@ -567,6 +572,28 @@ export function createManagerService({
 
     capabilities() {
       return adapters.capabilityMatrix();
+    },
+
+    /** `/bot db ...` — diagnostics on the bot's registered databases. */
+    async dbConsole(botId, kind = 'overview', actor = {}) {
+      const bot = await store.getBot(normalizeBotId(botId));
+      if (!bot) return failure('invalid_bot', 'That bot is not registered.');
+
+      const resolver = {
+        overview: dbDiagnostics.overview,
+        stats: dbDiagnostics.stats,
+        usage: dbDiagnostics.usage,
+        optimize: dbDiagnostics.optimize,
+        report: dbDiagnostics.report,
+      }[kind];
+      if (!resolver) return failure('unsupported', `Unknown database view: ${kind}`);
+
+      // Diagnostics are read-only; the heavier audit-tracing views are recorded
+      // so a human can see a report or an optimize run was produced.
+      if (kind === 'optimize' || kind === 'report') {
+        await audit(actor, { action: `db.${kind}`, botId: bot.botId, outcome: 'ok' });
+      }
+      return resolver(botId);
     },
 
     close() {

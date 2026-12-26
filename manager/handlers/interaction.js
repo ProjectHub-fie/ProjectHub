@@ -31,6 +31,7 @@ import {
   buildRegisterResultEmbed,
   buildStatsEmbed,
   buildStatusAllEmbed,
+  buildDatabaseEmbed,
   buildStatusEmbed,
   buildUnregisterConfirmEmbed,
 } from '../lib/embeds.js';
@@ -45,6 +46,7 @@ import {
   optionValue,
   parseButtonId,
   parseNodeList,
+  subcommandGroupOf,
   subcommandOf,
 } from '../lib/commands.js';
 import { parseIdList } from '../lib/config.js';
@@ -135,6 +137,9 @@ async function handleCommand(interaction, { service, config }) {
   }
 
   const subcommand = subcommandOf(interaction) || '';
+  const group = subcommandGroupOf(interaction);
+  if (group === 'db') return dbCommand(interaction, actor, { service, config }, subcommand);
+
   switch (subcommand) {
     case 'list':
       return listCommand(interaction, actor, { service, config });
@@ -165,6 +170,20 @@ async function handleCommand(interaction, { service, config }) {
     default:
       return send(interaction, notice('Unknown manager command.', { dangerous: true }));
   }
+}
+
+/** `/bot db [overview|stats|usage|optimize|report] bot-name:<bot>`. */
+async function dbCommand(interaction, actor, { service, config }, view) {
+  const bot = await botFromOption(interaction, service);
+  const auth = authorizeCommand({ command: 'db', ...actor, config, bot });
+  if (!auth.allowed) return send(interaction, notice(auth.message, { dangerous: true }));
+  if (!bot) return send(interaction, notice('That bot is not registered.'));
+
+  const kind = ['overview', 'stats', 'usage', 'optimize', 'report'].includes(view) ? view : 'overview';
+  await defer(interaction);
+  const result = await service.dbConsole(bot.botId, kind, actor);
+  if (!result.ok) return interaction.editReply(notice(result.message || 'The database diagnostics could not be produced.'));
+  return interaction.editReply({ embeds: [buildDatabaseEmbed(result.report)] });
 }
 
 function botFromOption(interaction, service) {
